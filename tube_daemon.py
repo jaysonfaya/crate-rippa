@@ -6,7 +6,9 @@
 #   SEARCH <query> <n>            -> S <id> <title> <channel> <seconds>  (n times)  END <count>
 #   PLISTS <query> <n>            -> P <id> <title> <channel> <videos>   ...        END <count>
 #   OPEN <playlist id> <n>        -> S ...                                          END <count>
-#   RESOLVE <video id>            -> URL <media url> <user agent> <seconds> <title> | ERR <why>
+#   RESOLVE <video id>            -> URL <media url> <user agent> <seconds> <title> <picture url or -> <picture height> | ERR <why>
+#                                    (the picture: a video-only stream up to 360p, H.264 first, else VP9/VP8, never AV1, from the
+#                                     same page visit: no second request to YouTube)
 #   UPDATE <path of yt-dlp>       -> UPD <text>     (downloads the newest yt-dlp next to the old one)
 #   QUIT
 # Any failure answers ERR <short reason>. Uses the open-source yt-dlp (Unlicense). Part of the plugin, MIT.
@@ -135,7 +137,29 @@ def resolve(vid):
         out("ERR", "NO AUDIO FOUND")
         return
     ua = (d.get("http_headers") or {}).get("User-Agent", "")
-    out("URL", url, ua, secs(d), d.get("title") or vid)
+    vurl, vh = pick_video(d.get("formats") or [])
+    out("URL", url, ua, secs(d), d.get("title") or vid, vurl or "-", vh)
+
+
+def pick_video(formats):
+    """The picture for the plugin's TV and for clips: a video-only stream, at most 360 lines if there is one (bigger ones are
+    too slow to decode on a Live 1), H.264 first (every ffmpeg plays it fast), then VP9 / VP8; AV1 never. Returns (url, height)
+    or ("", 0)."""
+    best = None
+    for f in formats:
+        if not f.get("url") or (f.get("vcodec") or "none") == "none":
+            continue
+        vc, h = f.get("vcodec") or "", int(f.get("height") or 0)
+        if vc.startswith("av01") or h <= 0:
+            continue
+        proto = f.get("protocol") or ""
+        if proto and not proto.startswith("http"):
+            continue                                  # HLS / DASH manifests: the fetcher wants one plain file
+        rank = (0 if h <= 360 else 1, 0 if vc.startswith("avc1") else 1 if vc.startswith("vp09") or vc.startswith("vp9") else 2,
+                -h if h <= 360 else h, 0 if (f.get("acodec") or "none") == "none" else 1)
+        if best is None or rank < best[0]:
+            best = (rank, f["url"], h)
+    return (best[1], best[2]) if best else ("", 0)
 
 
 def fetch(url, ua):

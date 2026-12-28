@@ -8,7 +8,7 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 MV="${MPC_VST:?set MPC_VST to an mpc-vst-plugins checkout}"
-VERSION="${VERSION:-1.0.2}"
+VERSION="${VERSION:-1.1.0}"
 TARGET="${TARGET:-armv7}"
 case "$TARGET" in armv7|aarch64) ;; *) echo "TARGET must be armv7 or aarch64"; exit 1 ;; esac
 cd "$HERE"
@@ -32,7 +32,7 @@ SO="$B/jj_craterippa.so"; [ "$TARGET" = aarch64 ] && SO="$B/aarch64/jj_crateripp
 python3 "$MV/tools/release.py" --so "$SO" --skin "$B/skin/JJ DA PLUG - VST - Crate Rippa" \
   --entry "$B/pluginlist-entry.xml" --version "$VERSION" --extra "$HERE/work/bin:craterippa/bin" --id crate-rippa --license MIT \
   --requires "A network connection (Wi-Fi) for YouTube" \
-  --about "CRATE RIPPA by JJ DA PLUG: YouTube on a turntable. Search, scratch, chop to 64 pads, edit, export WAVs." -o "$HERE/dist"
+  --about "CRATE RIPPA by JJ DA PLUG: YouTube on a turntable with the video on a retro TV. Chop to 64 pads (each keeps its speed), pads fire their clips, EXPORT KIT to JF VIZ." -o "$HERE/dist"
 # the USB plugin manager drops a package with links or with files missing from SHA256SUMS, without a message: check it here
 python3 - "$HERE"/dist/*-mpc-"$TARGET".zip <<'PY'
 import sys, zipfile, stat

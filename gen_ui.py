@@ -13,7 +13,7 @@ IMG = OUT + "/images"
 os.makedirs(IMG, exist_ok=True)
 for f in ("dog_logo.png", "jf_gold.png"):
     shutil.copy(OUT + "/" + f, IMG + "/" + f)
-VERSION_TXT = "1.0"
+VERSION_TXT = "1.1"
 ROWS, WCOLS, WLEV, NEV, NPLAT_ = 7, 80, 24, 32, 24
 NISO = ["FULL MIX", "NO VOCALS", "VOCAL BAND", "BASS", "KICK + HATS", "NO BASS", "HIGHS"]
 INK, BLK, GOLD, PINK, DIM2 = "#f4f1ea", "#0e0e0f", "#ffb52e", "#ff6b8a", "#3a3834"
@@ -93,6 +93,11 @@ ro("display_rev", "Display rev", poll=False)
 KB_ROWS = ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm"]
 for c in "".join(KB_ROWS): trig("k_" + c, "Key " + c.upper())
 for k, n in (("k_spc", "Space"), ("k_del", "Delete"), ("k_clr", "Clear text"), ("k_go", "Search now"), ("k_close", "Close keys")): trig(k, n)
+# 1.1 (appended: older projects keep their indices): the TV, the chop's own speed
+opt("video", "Video", ["TV OFF", "TV ON"], 1)
+ro("tv_txt", "TV")
+trig("spd", "Chop Speed")
+ro("spd_txt", "Chop Speed text")
 json.dump({"name": "Crate Rippa", "params": P}, open(OUT + "/params.json", "w"), indent=1)
 
 # ================================================================== CRATE DIGGA drawing helpers (unchanged)
@@ -345,6 +350,7 @@ _sc = Image.new("RGBA", (40, 330), (0, 0, 0, 0)); ImageDraw.Draw(_sc).rounded_re
 for on in (False, True):
     fill, stroke = (("#3a2606", GOLD) if on else (BLK, INK))
     svg("row" + ("_on" if on else ""), 670, 44, sk_rect(3, 3, 663, 37, 10, fill, stroke, 2.8))
+    svg("rown" + ("_on" if on else ""), 446, 44, sk_rect(3, 3, 439, 37, 10, fill, stroke, 2.8))
     svg("field" + ("_on" if on else ""), 470, 56, sk_rect(3, 3, 463, 49, 12, "#000", GOLD if not on else INK, 3))
 for nm, on in (("pad", False), ("pad_on", True)):
     sh = '<path d="%s" fill="#2c2b28"/>' % smooth(rr_pts(8, 9, 130, 54, 12))
@@ -374,6 +380,10 @@ for k, w, h, l, sz, kind in (("search", 120, 56, "SEARCH", 32, "silver"), ("hist
                              ("minus", 52, 46, "-", 38, "rubber"), ("plus", 52, 46, "+", 38, "rubber"),
                              ("isosel", 330, 56, "TO SELECTED PAD", 30, "rubber"), ("isobank", 330, 56, "TO WHOLE BANK", 30, "silver"),
                              ("ytdlp", 240, 52, "UPDATE YT-DLP", 28, "rubber"),
+                             ("playstop2", 130, 54, "PLAY/STOP", 24, "silver"), ("cueset2", 130, 54, "SET CUE", 26, "rubber"),
+                             ("cuego2", 130, 54, "GO TO CUE", 24, "rubber"), ("undo2", 130, 54, "UNDO", 30, "rubber"),
+                             ("clrpad2", 130, 54, "CLEAR PAD", 24, "rubber"), ("clrbank2", 130, 54, "CLEAR BANK", 22, "rubber"),
+                             ("learn2", 186, 54, "LEARN PADS", 28, "rubber"), ("exportkit", 186, 54, "EXPORT KIT", 30, "silver"),
                              ("kclose", 150, 62, "CLOSE", 30, "rubber"), ("kclr", 150, 62, "CLEAR", 30, "rubber"),
                              ("kspc", 420, 62, "SPACE", 32, "rubber"), ("kgo", 300, 62, "SEARCH", 36, "silver"), ("kdel", 160, 62, "DEL", 32, "rubber")):
     pair(k, w, h, l, sz, kind)
@@ -400,19 +410,40 @@ def box(x, y, w, h, title=None):   # a hand-drawn panel (plugin coordinates)
     if title: g += '<rect x="%d" y="%d" width="%d" height="22" fill="%s"/>' % (x + 18, y - 11, int(text_w(title, 18, spacing=2)) + 16, BLK) + txc(title, x + 26, y, 18, GOLD, "start", "BebasNeue", 2)
     return g
 
+KEY = "#03FB07"   # the TV's glass: the exact key colour the screen layer looks for (screen.c), a crisp 16:10 rectangle
+def tv_art(x, y, gw, gh, small=False):
+    """A retro tube TV (plugin coordinates): body, the glass in the key colour, knobs, JJ VISION. The glass starts at x+12, y+12."""
+    bw, bh = gw + 24, gh + (70 if not small else 62)
+    g = sk_rect(x, y, bw, bh, 18, "#1c1a16", INK, 3.5, 1.4)
+    if not small:   # rabbit ears
+        g += sk_line(x + bw / 2, y, x + bw / 2 - 46, y - 26, INK, 3, .6, .5) + sk_line(x + bw / 2, y, x + bw / 2 + 52, y - 22, INK, 3, .6, .5)
+    gx, gy = x + 12, y + 12
+    g += '<rect x="%d" y="%d" width="%d" height="%d" fill="%s" shape-rendering="crispEdges"/>' % (gx, gy, gw, gh, KEY)
+    g += '<rect x="%d" y="%d" width="%d" height="%d" rx="10" fill="none" stroke="#050505" stroke-width="6"/>' % (gx - 2, gy - 2, gw + 4, gh + 4)
+    g += sk_rect(gx - 5, gy - 5, gw + 10, gh + 10, 12, "none", INK, 2.6, .8, False)
+    ky = gy + gh + (36 if not small else 32)
+    g += sk_ell(x + bw - 26, ky, 10, 10, "#2a2927", INK, 2.4, .5) + sk_ell(x + bw - 52, ky, 8, 8, "#2a2927", INK, 2.4, .5)
+    g += sk_line(x + bw - 26, ky, x + bw - 20, ky - 7, GOLD, 2.4, .2, .2)
+    g += txc("JJ VISION", x + 16, ky + 7, 18 if not small else 16, GOLD, "start", "BebasNeue", 2)
+    return g
+TVP = (1030, 228, 208, 130)    # PLAYER: body x, y; glass w x h (16:10)
+TVC = (1052, 380, 182, 114)    # CHOP
+
 _arm = (sk_ell(455, 150, 22, 22, "#2a2927", INK, 3, .8) + sk_ell(455, 150, 8, 8, INK, INK, 1, .3) +
         '<path d="M455 150 L300 292" stroke="%s" stroke-width="12" stroke-linecap="round"/><path d="M455 150 L300 292" stroke="%s" stroke-width="5" stroke-linecap="round"/>' % (INK, BLK) +
         sk_rect(280, 282, 38, 20, 6, GOLD, INK, 3, .8, False).replace('/>', ' transform="rotate(-45 299 292)"/>', 1) +
         sk_rect(446, 100, 18, 40, 5, INK, INK, 2, .6, False))
 overlay("lbl_player", [sk_rect(16, 108, 504, 508, 22, "none", INK, 4, 1.8), '<circle cx="175" cy="259" r="138" fill="#050505" stroke="%s" stroke-width="3"/>' % INK, _arm,
     L("PITCH", 492, 318, 18, INK, "middle", 2), L("TOUCH THE RECORD TO SCRATCH", 175, 498, 17, INK, "middle", 2), L("RANGE", 352, 670, 15, "#a8a49a", sp=2),
-    box(530, 108, 734, 508), L("SWIPE", 1238, 304, 13, GOLD, "middle", 1), L("SWIPE", 1238, 610, 13, GOLD, "middle", 1),
+    box(530, 108, 734, 508), L("SWIPE", 1004, 304, 13, GOLD, "middle", 1),
+    tv_art(TVP[0], TVP[1], TVP[2], TVP[3]),
     L("SONG MIX", 1040, 652, 13, "#a8a49a", "middle", 2), L("PAD MIX", 1170, 652, 13, "#a8a49a", "middle", 2)],
     [(780, 284, 460, 26)])
 _kb = '<rect x="10" y="104" width="1260" height="520" fill="%s"/>' % BLK + sk_rect(16, 108, 1248, 508, 22, BLK, INK, 4, 1.8) + sk_rect(48, 122, 1184, 56, 12, "#000", GOLD, 3)
 svg("kb_panel", 1280, 628, _kb)
-overlay("lbl_chop", [box(16, 108, 586, 508), box(612, 108, 652, 250, "CHOP"), box(612, 372, 652, 110, "TRANSPORT + CUE"), box(612, 496, 652, 120, "PADS")],
-        [(305, 670, 560, 24), (940, 262, 620, 24), (790, 484, 300, 26), (1100, 484, 300, 26)])
+overlay("lbl_chop", [box(16, 108, 586, 508), box(612, 108, 652, 250, "CHOP"), box(612, 372, 428, 110, "TRANSPORT + CUE"), box(612, 496, 428, 120, "PADS"),
+                     tv_art(TVC[0] - 6, TVC[1] - 6, TVC[2], TVC[3], True)],
+        [(305, 670, 560, 24), (940, 262, 620, 24), (720, 484, 200, 26), (930, 484, 200, 26)])
 overlay("lbl_wave", [box(16, 108, 1248, 326), box(16, 444, 1248, 172),
     L("START", 30, 270, 15, GOLD, sp=2), L("END", 30, 422, 15, GOLD, sp=2), L("ENVELOPE", 40, 532, 14, "#a8a49a", sp=3),
     L("PITCH", 700, 604, 14, "#a8a49a", "middle", 2), L("LEVEL", 820, 604, 14, "#a8a49a", "middle", 2)],
@@ -423,12 +454,14 @@ overlay("lbl_isolate", [box(16, 108, 1248, 246, "ISOLATE THE SONG"), box(16, 370
 info = [("CRATE RIPPA  V" + VERSION_TXT, 42, GOLD), ("CREATOR: JJ DA PLUG", 26, INK), ("", 0, 0),
         ("WHAT IT DOES", 24, GOLD),
         ("SEARCH YOUTUBE (SONGS OR PLAYLISTS), SPIN THE SONG ON THE TURNTABLE, SCRATCH IT,", 19, "#cfcbc0"),
-        ("CHOP IT ONTO 64 PADS (4 BANKS) BY HITS, BEATS OR LAZY, EDIT EVERY CHOP, EXPORT WAVS.", 19, "#cfcbc0"), ("", 0, 0),
+        ("CHOP IT ONTO 64 PADS (4 BANKS) BY HITS, BEATS OR LAZY, EDIT EVERY CHOP, EXPORT THE KIT.", 19, "#cfcbc0"),
+        ("JJ VISION: THE TV PLAYS THE VIDEO WITH THE RECORD; A PAD FIRES ITS OWN CLIP. CHOPS KEEP THEIR SPEED.", 19, "#cfcbc0"), ("", 0, 0),
         ("HOW", 24, GOLD),
         ("PLAYER: TAP THE SEARCH FIELD, TYPE, SEARCH. SWIPE THE BAR NEXT TO THE LIST TO SCROLL.", 19, "#cfcbc0"),
         ("CHOP: LAZY = PLAY AND HIT PADS. HITS / BEATS = SET THE CUE, AUTO CHOP. COPY, MOVE, SWAP, UNDO.", 19, "#cfcbc0"),
         ("WAVE: DRAG START AND END, FINE STEPS, ATTACK DECAY SUSTAIN RELEASE, PITCH, MUTE GROUPS.", 19, "#cfcbc0"),
-        ("PADS: LEARN PADS ASKS FOR THE FIRST AND THE LAST PAD, ANY BANK, ANY KEY OR SCALE.", 19, "#cfcbc0"), ("", 0, 0),
+        ("PADS: LEARN PADS ASKS FOR THE FIRST AND THE LAST PAD, ANY BANK, ANY KEY OR SCALE.", 19, "#cfcbc0"),
+        ("EXPORT KIT: WAVS TO MPC DOCUMENTS/CRATE RIPPA, CLIPS TO JF VIZ/CLIPS/CRATE RIPPA.", 19, "#cfcbc0"), ("", 0, 0),
         ("USES YT-DLP (UNLICENSE), FFMPEG (GPL), PYTHON (PSF). NOT MADE BY OR WITH YOUTUBE OR AKAI.", 16, "#a8a49a"),
         ("ONLY SAMPLE WHAT YOU MAY USE. CLEAR SAMPLES BEFORE YOU RELEASE MUSIC.", 16, "#a8a49a")]
 parts = [box(16, 108, 336, 508), box(366, 108, 898, 508)]
@@ -478,9 +511,12 @@ gbtn("kb_open", "q_txt", 770, Y(138), 440, 56, "field", 24, "ffb52e", "left", KB
 seg("find", 1105, Y(138), 95, 50, KBH)
 btn("history", 1206, Y(198), 100, 50, "history", KBH)
 btn("search", 1086, Y(198), 120, 50, "search", KBH)
-ro_("res_head", 780, Y(198), 460, 26, 17, "a8a49a", "left", "semibold", KBH)
-for i in range(ROWS): gbtn("rt%d" % (i + 1), "r%d" % (i + 1), 878, Y(238 + i * 42), 664, 38, "row", 19, "f4f1ea", "left", KBH)
-add("slider_v cx=1238 cy=%d w=40 h=290 label=\"\" key=scroll img=images/scr_thumb.png base=images/scr_track.png ns=0 vs=0 bw=56 when=%s" % (Y(370), KBH))
+ro_("res_head", 760, Y(198), 420, 26, 17, "a8a49a", "left", "semibold", KBH)
+for i in range(ROWS): gbtn("rt%d" % (i + 1), "r%d" % (i + 1), 765, Y(238 + i * 42), 438, 38, "rown", 17, "f4f1ea", "left", KBH)
+add("slider_v cx=1004 cy=%d w=40 h=240 label=\"\" key=scroll img=images/scr_thumb.png base=images/scr_track.png ns=0 vs=0 bw=48 when=%s" % (Y(354), KBH))
+# JJ VISION: the TV (its glass is drawn in the key colour in lbl_player), its state, VIDEO ON/OFF
+ro_("tv_txt", TVP[0] + 12 + TVP[2] // 2, Y(TVP[1] + 12 + TVP[3] + 18), TVP[2], 20, 13, "ffb52e", "center", "bold", KBH)
+seg("video", TVP[0] + 12 + TVP[2] // 2, Y(484), 98, 42, KBH)
 add("slider_h cx=830 cy=%d w=560 h=26 label=\"\" key=seek img=images/seek_thumb.png base=images/seek_track.png ns=0 vs=0 bw=560 when=%s" % (Y(526), KBH))
 ro_("time", 1180, Y(526), 150, 28, 19, "ffb52e", "right", "bold", KBH)
 btn("rew", 584, Y(594), 76, 44, "rew", KBH)
@@ -523,16 +559,18 @@ btn("bpm_detect", 860, Y(212), 140, 44, "detect", "chop_by:BEATS")
 btn("bpm_mpc", 860, Y(262), 140, 44, "mpcbpm", "chop_by:BEATS")
 seg("slice", 1090, Y(236), 104, 40, "chop_by:BEATS", rows=2)
 btn("auto", 938, Y(330), 620, 40, "autobeats", "chop_by:BEATS")
-ro_("time", 790, Y(398), 300, 26, 19, "ffb52e", "left", "bold")
-ro_("cue_txt", 1100, Y(398), 300, 26, 19, "ff6b8a", "right", "bold")
-btn("play", 710, Y(446), 170, 54, "playstop")
-btn("cue_set", 885, Y(446), 160, 54, "cueset")
-btn("cue_go", 1060, Y(446), 170, 54, "cuego")
-btn("undo", 700, Y(536), 150, 54, "undo")
-btn("clr_pad", 860, Y(536), 150, 54, "clrpad")
-btn("clr_bank", 1025, Y(536), 160, 54, "clrbank")
-btn("learn", 740, Y(594), 200, 54, "learn")
-btn("export", 960, Y(594), 200, 54, "export")
+ro_("time", 720, Y(398), 200, 26, 19, "ffb52e", "left", "bold")
+ro_("cue_txt", 930, Y(398), 200, 26, 19, "ff6b8a", "right", "bold")
+btn("play", 690, Y(446), 130, 54, "playstop2")
+btn("cue_set", 826, Y(446), 130, 54, "cueset2")
+btn("cue_go", 962, Y(446), 130, 54, "cuego2")
+btn("undo", 690, Y(536), 130, 54, "undo2")
+btn("clr_pad", 826, Y(536), 130, 54, "clrpad2")
+btn("clr_bank", 962, Y(536), 130, 54, "clrbank2")
+btn("learn", 721, Y(594), 186, 54, "learn2")
+btn("export", 935, Y(594), 186, 54, "exportkit")
+# the small TV: a pad hit shows its clip here
+ro_("tv_txt", TVC[0] + TVC[2] // 2, Y(TVC[1] + TVC[3] + 14), TVC[2], 18, 12, "ffb52e", "center", "bold")
 
 # ---- WAVE: the selected pad on the waveform (drag START / END, fine steps), its envelope and its sound
 tab("WAVE", "lbl_wave", "pitch,level,ed_a,ed_r")
@@ -560,7 +598,7 @@ ro_("grp_txt", 1010, Y(530), 96, 30, 17, "ffb52e", "center", "bold")
 btn("grp_p", 1085, Y(530), 52, 46, "plus")
 seg("velo", 1010, Y(588), 90, 40)
 btn("ed_play", 1185, Y(530), 140, 50, "edplay")
-ro_("sel", 1185, Y(588), 150, 26, 14, "a8a49a", "center")
+gbtn("spd", "spd_txt", 1183, Y(588), 146, 40, "b_dyn", 18)   # the chop's own speed: tap = 1:1 / the deck's speed now
 
 # ---- ISOLATE
 tab("ISOLATE", "lbl_isolate", "iso,iso_pad")
@@ -580,10 +618,10 @@ ro_("ytdlp_txt", 1000, Y(578), 320, 30, 18, "a8a49a", "left")
 btn("ytdlp_update", 1140, Y(530), 240, 52, "ytdlp")
 open(OUT + "/layout.conf", "w").write("\n".join(Lc) + "\n")
 
-json.dump({"name": "Crate Rippa", "vendor": "JJ DA PLUG", "uid": "JJcR", "version": 1002, "so": "jj_craterippa.so", "params": "params.json",
+json.dump({"name": "Crate Rippa", "vendor": "JJ DA PLUG", "uid": "JJcR", "version": 1100, "so": "jj_craterippa.so", "params": "params.json",
            "layout": "layout.conf", "art": "html", "targets": ["armv7", "aarch64"],
            "defines": {"PARAM_TEXT_MAX": 128, "HAS_DISPLAY_REV": 1, "HAS_SONG_POS": 1, "HAS_LFO_BPM": 1, "MODULE_SUBDIR": "\"craterippa\""},
-           "build": {"root": ".", "sources": ["engine.c"], "cflags": ["-O2", "-Wno-format-truncation"],
+           "build": {"root": ".", "sources": ["engine.c", "src/tv.c", "src/screen.c", "src/hook.c"], "cflags": ["-O2", "-Wno-format-truncation"],
                      # Live III (Gen2, RK3588: Cortex-A76 + A55): -O3 tuned for its cores, plain ARMv8-A code so every core runs it
                      "cflags_aarch64": ["-O3", "-march=armv8-a", "-mtune=cortex-a76.cortex-a55"], "libs": ["-lpthread", "-lm", "-ldl"]}},
           open(OUT + "/vst.json", "w"), indent=1)

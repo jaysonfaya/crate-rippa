@@ -34,7 +34,12 @@
 #include <stdarg.h>
 #include "engine.h"
 
-#define VERSION "1.0.2"
+#include "src/tv.h"
+#include "src/screen.h"
+struct inst;
+static void tv_pick(struct inst *t);
+
+#define VERSION "1.1.0"
 #define SR 44100
 #define MAX_SEC 600
 #define MAXF (SR * MAX_SEC)
@@ -236,7 +241,7 @@ static inline void iso_run(iso_t *st, int mode, float *l, float *r) {
 }
 
 /* ------------------------------------------------------------------ data */
-typedef struct { int refs; int16_t *d; int len; char file[48]; } smp_t;   /* a pad's own frozen audio */
+typedef struct { int refs; int16_t *d; int len; char file[48]; vclip_t *vc; char vid[16]; int voff; } smp_t;   /* a pad's own frozen audio (and picture, from song frame voff of video vid) */
 
 typedef struct {
     int used;
@@ -250,6 +255,8 @@ typedef struct {
     int mode;            /* 0 one shot, 1 gate */
     int rev, iso;
     int auto_end;        /* end follows the next chop (lazy chops) */
+    float speed;         /* the deck's speed when it was chopped (0 or 1: as recorded); vinyl, or with klock only the tempo */
+    int klock;
 } pad_t;
 
 typedef struct {
@@ -261,12 +268,15 @@ typedef struct {
     int rev, iso, start, end;
     smp_t *s;
     iso_t f;
+    /* key-locked pads (and the deck with key lock): grains at normal pitch, the grain start moves with the tempo (WSOLA) */
+    int gran, ngr;
+    double tempo, hopc, gsrc[6], gt[6];
 } voice_t;
 
 typedef struct { char id[40]; char title[100]; char chan[48]; int secs; int kind; /* 0 video, 1 playlist, 2 history */ } res_t;
 
 enum { ST_IDLE, ST_RESOLVE, ST_LOAD, ST_READY, ST_ERROR };
-enum { J_NONE, J_SEARCH, J_PLISTS, J_OPEN, J_RESOLVE, J_UPDATE };
+enum { J_NONE, J_SEARCH, J_PLISTS, J_OPEN, J_RESOLVE, J_UPDATE, J_VRESOLVE };
 enum { CH_HITS, CH_BEATS, CH_LAZY };
 
 typedef struct inst {
@@ -299,6 +309,7 @@ typedef struct inst {
     double rep_t;
     struct { double src; int age; } gr[6];
     int ngr, hopc;
+    voice_t dg;                    /* the deck with key lock: the same grain reader as the pads */
     int was_playing;
     double last_ppq;
     volatile int stop_req;
@@ -351,10 +362,28 @@ typedef struct inst {
     unsigned load_gen;
     pid_t fpid, gpid;   /* ffmpeg and the Python fetcher that feeds it */
     /* ---- job thread */
-    struct job { int kind; char path[560]; int16_t *d; int len; pad_t pp; struct job *next; } *jobs;
+    struct job { int kind; char path[560]; int16_t *d; int len; pad_t pp; struct job *next; vclip_t *vc; int voff; char vsrc[540]; } *jobs;
     volatile int exporting;
     char state_buf[8192];
+    /* ---- the song's RESOLVE: its own slot, a search never pushes it aside */
+    int rjob;
+    char rjob_arg[40];
+    /* ---- video (the TV) */
+    pthread_t vid_th;
+    pthread_cond_t vid_cv;
+    int vid_req, video_on, vurl_wait;
+    char vurl[4096], vua[256], vurl_id[40];
+    vclip_t *song_vc;              /* the song's frames (in the vc list) */
+    volatile int vstate;
+    volatile double vmb;           /* MB of picture downloaded */
+    char vmsg[64];
+    pid_t vfpid, vgpid;            /* ffmpeg (decoding) and the Python fetcher (downloading) */
+    /* what the TV shows, written by the audio thread: the last pad hit that still sounds (pad, song frame, its own picture) */
+    volatile int tv_pad;
+    volatile double tv_pos;
+    vclip_t *volatile tv_vc;
 } inst_t;
+enum { VS_OFF, VS_WAIT, VS_TUNE, VS_DECODE, VS_READY, VS_NONE };
 
 static void padmap_build(struct inst *t);
 static void pad_hit(struct inst *t, int idx, float vel, int from_screen);
@@ -376,7 +405,7 @@ static smp_t *smp_new(int16_t *d, int len) {
 }
 static void smp_ref(smp_t *s) { if (s) s->refs++; }
 static void smp_unref(smp_t *s) {
-    if (s && --s->refs <= 0) { free(s->d); free(s); }
+    if (s && --s->refs <= 0) { vc_free(s->vc); free(s->d); free(s); }
 }
 static void pad_clear(pad_t *p) {
     smp_unref(p->s);
@@ -438,15 +467,102 @@ static int write_wav(const char *path, const int16_t *d, int frames) {
     return rename(tmp, path);
 }
 
-enum { JOB_RAW, JOB_WAV, JOB_HIST, JOB_DONE, JOB_FILE };
+enum { JOB_RAW, JOB_WAV, JOB_HIST, JOB_DONE, JOB_FILE, JOB_VID, JOB_CLIP };
+static void write_clip(inst_t *t, struct job *j);
+static int clips_done, clips_low;
 
 static inline void fetch(const int16_t *d, int len, double pos, float *l, float *r);
 
-/* a pad as it sounds: start/end, reverse, pitch, isolation, level, a short fade at both ends */
+/* how a pad's voice reads: plain at rate = pitch x speed (vinyl), or with key lock grains at the pitch while the start moves
+   with the speed. The same for the live pads, the bounce (WAV, clips) and the deck. */
+static void voice_setup(voice_t *v, const pad_t *p) {
+    double sp = p->speed > 0.05f ? p->speed : 1.0;
+    v->gran = p->klock && fabs(sp - 1.0) > 0.0005;
+    v->rate = pow(2.0, p->pitch / 12.0) * (v->gran ? 1.0 : sp);
+    v->tempo = v->gran ? sp : v->rate;
+}
+/* one frame of a voice, then on to the next. Key lock is WSOLA: each new grain starts where the sound fits on to what the
+   newest grain plays right now (else a steady tone comes out shifted by the hop's phase jump: no key lock at all) */
+static void voice_read(voice_t *v, const int16_t *d, int len, float *l, float *r) {
+    if (!v->gran) {
+        fetch(d, len, v->pos, l, r);
+        v->pos += v->rev ? -v->rate : v->rate;
+        return;
+    }
+    enum { GL = 1024, HS = 256, W = 256, LL = 384, J = 4, NJ = LL / J };
+    static float win[GL + 1];
+    static int win_ok;
+    if (!win_ok) { for (int k = 0; k <= GL; k++) win[k] = 0.5f - 0.5f * cosf(6.2831853f * k / GL); win_ok = 1; }
+    const double dir = v->rev ? -1.0 : 1.0, rd = v->rate;
+    if (v->hopc <= 0) {
+        if (v->ngr < 6) {
+            double src = v->pos;
+            int nk = -1;
+            for (int k = 0; k < v->ngr; k++) if (nk < 0 || v->gt[k] < v->gt[nk]) nk = k;
+            if (nk >= 0) {
+                const double nat = v->gsrc[nk] + dir * v->gt[nk] * rd;
+                float rl[NJ], rr[NJ];
+                for (int n = 0; n < NJ; n++) {
+                    int i = (int)(nat + n * J * rd * dir);
+                    if (i >= 0 && i < len) { rl[n] = d[2 * i]; rr[n] = d[2 * i + 1]; } else rl[n] = rr[n] = 0;
+                }
+                float best = -1e30f;
+                int bo = 0;
+                for (int pass = 0; pass < 2; pass++) {
+                    int a = pass ? bo - 5 : -W, b = pass ? bo + 5 : W, st = pass ? 1 : 6, c0 = bo;
+                    for (int off = a; off <= b; off += st) {
+                        if (pass && off == c0) continue;
+                        float c = 0, e = 1;
+                        double base = src + off;
+                        for (int n = 0; n < NJ; n++) {
+                            int i = (int)(base + n * J * rd * dir);
+                            if (i < 0 || i >= len) continue;
+                            float x = d[2 * i], y = d[2 * i + 1];
+                            c += x * rl[n] + y * rr[n];
+                            e += x * x + y * y;
+                        }
+                        c /= sqrtf(e);
+                        if (c > best) { best = c; bo = off; }
+                    }
+                }
+                src += bo;
+            }
+            v->gsrc[v->ngr] = src;
+            v->gt[v->ngr] = 0;
+            v->ngr++;
+        }
+        v->pos += dir * HS * v->tempo;
+        v->hopc += HS;
+    }
+    v->hopc -= 1;
+    float al = 0, ar = 0;
+    for (int k = 0; k < v->ngr; k++) {
+        double ix = v->gsrc[k] + dir * v->gt[k] * rd;
+        if (ix >= 0 && ix < len - 1) {
+            float a, b;
+            fetch(d, len, ix, &a, &b);
+            float w = win[(int)v->gt[k] < GL ? (int)v->gt[k] : GL];
+            al += w * a;
+            ar += w * b;
+        }
+        v->gt[k] += 1;
+    }
+    for (int k = 0; k < v->ngr;) {
+        if (v->gt[k] >= GL) { v->gsrc[k] = v->gsrc[v->ngr - 1]; v->gt[k] = v->gt[v->ngr - 1]; v->ngr--; } else k++;
+    }
+    *l = al * 0.5f;
+    *r = ar * 0.5f;
+}
+
+/* a pad as it sounds: start/end, reverse, pitch, the speed it was chopped at (key lock too), isolation, level, short fades */
 static int16_t *bounce(const pad_t *p, const int16_t *src, int slen, int *out_frames) {
     int s0 = clampi(p->start, 0, slen), s1 = clampi(p->end, s0, slen);
-    double rate = pow(2.0, p->pitch / 12.0);
-    int frames = (int)((s1 - s0) / rate);
+    voice_t v;
+    memset(&v, 0, sizeof v);
+    voice_setup(&v, p);
+    v.rev = p->rev;
+    v.pos = p->rev ? s1 - 1 : s0;
+    int frames = (int)((s1 - s0) / v.tempo);
     *out_frames = frames;
     if (frames < 32) return NULL;
     int16_t *o = malloc((size_t)frames * 4);
@@ -454,9 +570,8 @@ static int16_t *bounce(const pad_t *p, const int16_t *src, int slen, int *out_fr
     iso_t f;
     memset(&f, 0, sizeof f);
     for (int k = 0; k < frames; k++) {
-        double pos = p->rev ? s1 - 1 - k * rate : s0 + k * rate;
         float l, r;
-        fetch(src, slen, pos, &l, &r);
+        voice_read(&v, src, slen, &l, &r);
         iso_run(&f, p->iso, &l, &r);
         float g = p->level;
         if (k < 64) g *= k / 64.0f;
@@ -525,8 +640,18 @@ static void *job_main(void *arg) {
             FILE *f = fopen(tmp, "w");
             if (f) { fputs((char *)j->d, f); if (!fclose(f)) rename(tmp, j->path); }
             free(j->d);
+        } else if (j->kind == JOB_VID) {   /* a frozen pad's picture (vc_save checks the clip still lives) */
+            vc_save(j->vc, j->path);
+        } else if (j->kind == JOB_CLIP) {
+            write_clip(t, j);
+            free(j->d);
+            vc_free(j->vc);
         } else if (j->kind == JOB_DONE) {
-            set_status(t, j->path);
+            char msg[TXT];
+            if (clips_done) snprintf(msg, sizeof msg, "%s + %d CLIPS TO JF VIZ%s", j->path, clips_done, clips_low ? " (SOME IN LOW PICTURE)" : "");
+            else snprintf(msg, sizeof msg, "%s", j->path);
+            clips_done = clips_low = 0;
+            set_status(t, msg);
             t->exporting = 0;
         }
         free(j);
@@ -535,6 +660,7 @@ static void *job_main(void *arg) {
     while (t->jobs) {   /* quitting: drop the rest */
         struct job *j = t->jobs;
         t->jobs = j->next;
+        if (j->kind == JOB_CLIP) vc_free(j->vc);
         free(j->d);
         free(j);
     }
@@ -630,21 +756,33 @@ static void *net_main(void *arg) {
     char line[8192], cmd[400];
     pthread_mutex_lock(&t->m);
     while (!t->quit) {
-        if (t->job == J_NONE) { pthread_cond_wait(&t->net_cv, &t->m); continue; }
-        int job = t->job, n = t->job_n;
+        if (t->job == J_NONE && t->rjob == J_NONE) { pthread_cond_wait(&t->net_cv, &t->m); continue; }
+        int job, n;
         char a[200];
-        cpy(a, t->job_arg, sizeof a);
-        t->job = J_NONE;
+        if (t->rjob != J_NONE) {   /* the song first: a search waits, and never replaces it */
+            job = t->rjob; n = 1;
+            cpy(a, t->rjob_arg, sizeof a);
+            t->rjob = J_NONE;
+        } else {
+            job = t->job; n = t->job_n;
+            cpy(a, t->job_arg, sizeof a);
+            t->job = J_NONE;
+        }
         pthread_mutex_unlock(&t->m);
 
         for (char *c = a; *c; c++) if (*c == '\t' || *c == '\n') *c = ' ';
         const char *verb = job == J_SEARCH ? "SEARCH" : job == J_PLISTS ? "PLISTS" : job == J_OPEN ? "OPEN" :
-                           job == J_RESOLVE ? "RESOLVE" : "UPDATE";
+                           (job == J_RESOLVE || job == J_VRESOLVE) ? "RESOLVE" : "UPDATE";
         if (job == J_UPDATE) snprintf(cmd, sizeof cmd, "UPDATE\t%s/bin/yt-dlp\n", t->dir);
         else snprintf(cmd, sizeof cmd, "%s\t%s\t%d\n", verb, a, n);
-        if (daemon_send(t, cmd)) { pthread_mutex_lock(&t->m); if (t->sstate == ST_RESOLVE) t->sstate = ST_ERROR; continue; }
+        if (daemon_send(t, cmd)) {
+            pthread_mutex_lock(&t->m);
+            if (job == J_RESOLVE && t->sstate == ST_RESOLVE) t->sstate = ST_ERROR;
+            if (job == J_VRESOLVE) { t->vurl_wait = -1; pthread_cond_broadcast(&t->vid_cv); }
+            continue;
+        }
 
-        res_t *tmp = (job == J_RESOLVE || job == J_UPDATE) ? NULL : calloc(NRES, sizeof(res_t));
+        res_t *tmp = (job == J_RESOLVE || job == J_VRESOLVE || job == J_UPDATE) ? NULL : calloc(NRES, sizeof(res_t));
         int cnt = 0, done = 0;
         double limit = job == J_UPDATE ? 120 : 45;
         while (!done) {
@@ -654,7 +792,8 @@ static void *net_main(void *arg) {
                 daemon_stop(t);
                 set_status(t, r == 0 ? "YOUTUBE DOES NOT ANSWER: CHECK WIFI" : "HELPER STOPPED, TRY AGAIN");
                 pthread_mutex_lock(&t->m);
-                if (t->sstate == ST_RESOLVE) t->sstate = ST_ERROR;
+                if (job == J_RESOLVE && t->sstate == ST_RESOLVE) t->sstate = ST_ERROR;
+                if (job == J_VRESOLVE) { t->vurl_wait = -1; pthread_cond_broadcast(&t->vid_cv); }
                 pthread_mutex_unlock(&t->m);
                 break;
             }
@@ -686,13 +825,26 @@ static void *net_main(void *arg) {
                 char *url = field(&p), *ua = field(&p);
                 int secs = atoi(field(&p));
                 char *title = field(&p);
-                start_load_url(t, a, url, ua, secs, title);
+                char *vurl = field(&p);
+                pthread_mutex_lock(&t->m);   /* the picture's address comes with the same answer: no second visit to YouTube */
+                if (vurl[0] && strcmp(vurl, "-")) {
+                    cpy(t->vurl, vurl, sizeof t->vurl);
+                    cpy(t->vua, ua, sizeof t->vua);
+                    cpy(t->vurl_id, a, sizeof t->vurl_id);
+                    t->vurl_wait = 0;
+                } else if (job == J_VRESOLVE) t->vurl_wait = -1;
+                pthread_cond_broadcast(&t->vid_cv);
+                pthread_mutex_unlock(&t->m);
+                if (job == J_RESOLVE) start_load_url(t, a, url, ua, secs, title);
             } else if (!strcmp(k, "ERR")) {
                 done = 1;
                 char msg[TXT];
                 snprintf(msg, sizeof msg, "%s", field(&p));
                 upper(msg);
-                set_status(t, msg);
+                pthread_mutex_lock(&t->m);
+                if (job == J_VRESOLVE) { t->vurl_wait = -1; pthread_cond_broadcast(&t->vid_cv); }
+                pthread_mutex_unlock(&t->m);
+                if (job != J_VRESOLVE) set_status(t, msg);
                 pthread_mutex_lock(&t->m);
                 if (job == J_RESOLVE && t->sstate == ST_RESOLVE) t->sstate = ST_ERROR;
                 pthread_mutex_unlock(&t->m);
@@ -714,6 +866,15 @@ static void *net_main(void *arg) {
 
 static void net_request(inst_t *t, int job, const char *arg, int n) {
     pthread_mutex_lock(&t->m);
+    if (job == J_RESOLVE || job == J_VRESOLVE) {   /* the song's own slot */
+        if (!(job == J_VRESOLVE && t->rjob == J_RESOLVE && !strcmp(t->rjob_arg, arg))) {   /* a RESOLVE brings the picture too */
+            t->rjob = job;
+            cpy(t->rjob_arg, arg, sizeof t->rjob_arg);
+        }
+        pthread_cond_signal(&t->net_cv);
+        pthread_mutex_unlock(&t->m);
+        return;
+    }
     t->job = job;
     t->job_n = n;
     cpy(t->job_arg, arg, sizeof t->job_arg);
@@ -932,6 +1093,10 @@ static void freeze_pads(inst_t *t) {
         smp_t *s = smp_new(d, b - a);
         if (!s) continue;
         snprintf(s->file, sizeof s->file, "%s_%d_%d.raw", t->song_id[0] ? t->song_id : "song", a, b);
+        cpy(s->vid, t->song_id, sizeof s->vid);
+        s->voff = a;
+        if (t->song_vc)   /* the chop keeps its picture too */
+            s->vc = vc_slice(t->song_vc, (int)floor(a / (double)SR * TV_FPS), (int)ceil(b / (double)SR * TV_FPS) + 1);
         p->s = s;
         p->start -= a;
         p->end -= a;
@@ -949,6 +1114,12 @@ static void freeze_pads(inst_t *t) {
             j->len = s->len;
             job_add(t, j);
         }
+        if (s->vc && (j = calloc(1, sizeof *j))) {
+            j->kind = JOB_VID;
+            snprintf(j->path, sizeof j->path, "%s/pads/%.*s.vid", t->dir, (int)(strlen(s->file) - 4), s->file);
+            j->vc = s->vc;
+            job_add(t, j);
+        }
     }
     /* undo snapshots that still point into the old song can't come back */
     for (int u = 0; u < t->nundo; u++) pads_unref_all(t->undo[u]);
@@ -963,6 +1134,8 @@ static void new_song(inst_t *t, const char *id, const char *title, int secs) {
     t->gen++;
     if (t->fpid > 0) kill(t->fpid, SIGKILL);   /* the loader reaps it */
     if (t->gpid > 0) kill(t->gpid, SIGKILL);
+    if (t->vfpid > 0) kill(t->vfpid, SIGKILL);   /* the video thread reaps those */
+    if (t->vgpid > 0) kill(t->vgpid, SIGKILL);
     t->avail = 0;
     t->total = secs > 0 ? secs * SR : 0;
     t->nhop = 0;
@@ -1022,7 +1195,355 @@ static void open_song(inst_t *t, const char *id, const char *title, int secs, in
     }
     t->playing = autoplay;
     t->pfade = 0;
+    pthread_mutex_lock(&t->m);
+    t->vid_req = 1;   /* the TV: from the cache, or after the sound (one download at a time) */
+    pthread_cond_signal(&t->vid_cv);
+    pthread_mutex_unlock(&t->m);
     bump(t);
+}
+
+/* ------------------------------------------------------------------ the picture (TV) */
+/* A song's picture: the stream that RESOLVE found next to the sound (one visit to YouTube), downloaded by the Python fetcher
+ * into cache/<id>.vid after the sound has loaded (the sound first: one download at a time), then decoded by ffmpeg to small
+ * 16:10 frames at 15 a second, kept as JPEGs (a few MB a song). From the cache it is decoded at once. */
+static void vset(inst_t *t, int st, const char *msg) {
+    pthread_mutex_lock(&t->m);
+    t->vstate = st;
+    cpy(t->vmsg, msg ? msg : "", sizeof t->vmsg);
+    pthread_mutex_unlock(&t->m);
+    t->rev++;
+}
+static int vcancel(inst_t *t, unsigned g) { return t->quit || g != t->gen || !t->video_on; }
+
+static void *vid_main(void *arg) {
+    inst_t *t = arg;
+    pin_fast_cores();
+    pthread_mutex_lock(&t->m);
+    while (!t->quit) {
+        if (!t->vid_req) { pthread_cond_wait(&t->vid_cv, &t->m); continue; }
+        t->vid_req = 0;
+        unsigned g = t->gen;
+        char id[40];
+        cpy(id, t->song_id, sizeof id);
+        int on = t->video_on;
+        vclip_t *old = t->song_vc;
+        t->song_vc = NULL;
+        pthread_mutex_unlock(&t->m);
+        vc_free(old);   /* frozen pads keep their own copies */
+        if (!on || !id[0]) { vset(t, on ? VS_NONE : VS_OFF, on ? "" : "VIDEO OFF"); pthread_mutex_lock(&t->m); continue; }
+        char vp[540], part[560];
+        snprintf(vp, sizeof vp, "%s/cache/%s.vid", t->dir, id);
+        snprintf(part, sizeof part, "%s.part", vp);
+        struct stat st;
+        if (stat(vp, &st) || st.st_size < 10000) {
+            /* the sound first */
+            while (!vcancel(t, g) && (t->sstate == ST_RESOLVE || t->sstate == ST_LOAD)) {
+                if (t->vstate != VS_WAIT) vset(t, VS_WAIT, "TV: AFTER THE SOUND");
+                usleep(200000);
+            }
+            if (vcancel(t, g)) { pthread_mutex_lock(&t->m); continue; }
+            if (t->sstate == ST_ERROR) { vset(t, VS_NONE, "TV: NO SONG, NO PICTURE"); pthread_mutex_lock(&t->m); continue; }
+            /* its address: from the song's RESOLVE, else ask for it (a song from the cache) */
+            char url[4096] = "", ua[256] = "";
+            pthread_mutex_lock(&t->m);
+            if (strcmp(t->vurl_id, id) || !t->vurl[0]) {
+                t->vurl_wait = 1;
+                pthread_mutex_unlock(&t->m);
+                vset(t, VS_TUNE, "TV: ASKING YOUTUBE");
+                net_request(t, J_VRESOLVE, id, 1);
+                pthread_mutex_lock(&t->m);
+                double end = now_s() + 60;
+                while (!t->quit && g == t->gen && t->vurl_wait == 1 && strcmp(t->vurl_id, id) && now_s() < end) {
+                    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 250000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+                    pthread_cond_timedwait(&t->vid_cv, &t->m, &ts);
+                }
+            }
+            if (!strcmp(t->vurl_id, id) && t->vurl[0]) { cpy(url, t->vurl, sizeof url); cpy(ua, t->vua, sizeof ua); }
+            pthread_mutex_unlock(&t->m);
+            if (vcancel(t, g)) { pthread_mutex_lock(&t->m); continue; }
+            if (!url[0]) { vset(t, VS_NONE, "TV: NO PICTURE FOR THIS SONG"); pthread_mutex_lock(&t->m); continue; }
+            char py[520], scr[520], cd[460];
+            snprintf(py, sizeof py, "%s/bin/python3/bin/python3", t->dir);
+            snprintf(scr, sizeof scr, "%s/bin/tube_daemon.py", t->dir);
+            snprintf(cd, sizeof cd, "%s/cache", t->dir);
+            mkdirs(cd);
+            int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (fd < 0) { vset(t, VS_NONE, "TV: DISK FULL?"); pthread_mutex_lock(&t->m); continue; }
+            char *gargv[] = {py, "-u", "-s", scr, "--fetch", url, ua, NULL};
+            pid_t gp = spawn(py, gargv, -1, fd);
+            close(fd);
+            pthread_mutex_lock(&t->m); t->vgpid = gp; pthread_mutex_unlock(&t->m);
+            int status = -1;
+            vset(t, VS_TUNE, "TV: TUNING");
+            while (gp > 0) {
+                pid_t r = waitpid(gp, &status, WNOHANG);
+                if (r == gp || (r < 0 && errno != EINTR)) break;
+                if (vcancel(t, g)) kill(gp, SIGKILL);
+                if (!stat(part, &st)) t->vmb = st.st_size / 1048576.0;
+                usleep(150000);
+            }
+            pthread_mutex_lock(&t->m); t->vgpid = -1; pthread_mutex_unlock(&t->m);
+            int ok = gp > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && !stat(part, &st) && st.st_size > 10000 && !vcancel(t, g);
+            if (ok) rename(part, vp); else unlink(part);
+            if (vcancel(t, g)) { pthread_mutex_lock(&t->m); continue; }
+            if (!ok) { vset(t, VS_NONE, "TV: PICTURE DID NOT LOAD"); pthread_mutex_lock(&t->m); continue; }
+        }
+        /* decode: small 16:10 frames, 15 a second */
+        vset(t, VS_DECODE, "TV: WARMING UP");
+        char ff[520];
+        snprintf(ff, sizeof ff, "%s/bin/ffmpeg", t->dir);
+        int pp[2];
+        vclip_t *c = vc_new(TV_FPS, 0);
+        int frames = 0;
+        if (c && !pipe2(pp, O_CLOEXEC)) {
+            char vf[160];
+            snprintf(vf, sizeof vf, "fps=%g,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d", (double)TV_FPS, TV_W, TV_H, TV_W, TV_H);
+            char *argv[] = {ff, "-hide_banner", "-loglevel", "error", "-threads", "2", "-i", vp, "-an", "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1", NULL};
+            pid_t fp = spawn(ff, argv, -1, pp[1]);
+            close(pp[1]);
+            pthread_mutex_lock(&t->m);
+            if (g == t->gen) t->song_vc = c;   /* the TV shows frames as they come */
+            t->vfpid = fp;
+            pthread_mutex_unlock(&t->m);
+            if (fp > 0 && g != t->gen) kill(fp, SIGKILL);
+            const int fsz = TV_W * TV_H * 3;
+            uint8_t *rgb = malloc(fsz);
+            int have = 0;
+            while (rgb && fp > 0) {
+                ssize_t k = read(pp[0], rgb + have, fsz - have);
+                if (k < 0 && errno == EINTR) continue;
+                if (k <= 0) break;
+                have += (int)k;
+                if (have < fsz) continue;
+                have = 0;
+                uint8_t *jp = NULL;
+                int jn = 0;
+                if (!jpg_encode(rgb, TV_W, TV_H, 72, &jp, &jn)) { vc_lock(); vc_append(c, jp, jn); vc_unlock(); frames++; }
+                free(jp);
+                if (vcancel(t, g)) { kill(fp, SIGKILL); break; }
+                if (frames == 15) vset(t, VS_DECODE, "TV: ON AIR");
+            }
+            free(rgb);
+            close(pp[0]);
+            pthread_mutex_lock(&t->m); t->vfpid = -1; pthread_mutex_unlock(&t->m);
+            pid_t kf = fp;
+            reap(&kf);
+        }
+        if (vcancel(t, g)) { pthread_mutex_lock(&t->m); if (t->song_vc == c) t->song_vc = NULL; pthread_mutex_unlock(&t->m); if (c && t->song_vc != c) vc_free(c); pthread_mutex_lock(&t->m); continue; }
+        if (!frames) {
+            unlink(vp);   /* a file nothing here plays: the next load fetches it again */
+            pthread_mutex_lock(&t->m); if (t->song_vc == c) t->song_vc = NULL; pthread_mutex_unlock(&t->m);
+            vc_free(c);
+            vset(t, VS_NONE, "TV: PICTURE DID NOT DECODE");
+        } else {
+            char m[64];
+            snprintf(m, sizeof m, "TV: %d S OF PICTURE", (int)(frames / TV_FPS));
+            vset(t, VS_READY, m);
+        }
+        pthread_mutex_lock(&t->m);
+    }
+    pthread_mutex_unlock(&t->m);
+    return NULL;
+}
+
+/* EXPORT KIT, the picture part: one AVI per chop (MJPEG + the chop's sound, 30 a second) for JF VIZ. The picture is decoded
+ * again from the song's video in the cache (480 x 270); without it, the TV's small frames. Each clip frame shows the song
+ * time the pad's voice would be at, so pitch, the chopped speed, key lock and reverse match the sound exactly. */
+static void write_clip(inst_t *t, struct job *j) {
+    int frames = 0;
+    int16_t *o = bounce(&j->pp, j->d, j->len, &frames);
+    if (!o) return;
+    const double OUT_FPS = 30;
+    const int len = j->len;
+    voice_t v;
+    memset(&v, 0, sizeof v);
+    voice_setup(&v, &j->pp);
+    const double tempo = v.tempo;   /* song frames per output frame */
+    int nout = (int)ceil(frames / (double)SR * OUT_FPS);
+    if (nout < 1) nout = 1;
+    uint8_t **hi = NULL;
+    int *hsz = NULL, nhi = 0, hw = 480, hh = 270;
+    double t0 = j->voff / (double)SR - 0.2, dur = len / (double)SR + 0.4;
+    if (t0 < 0) { dur += t0; t0 = 0; }
+    struct stat st;
+    if (j->vsrc[0] && !stat(j->vsrc, &st)) {
+        char ff[520];
+        snprintf(ff, sizeof ff, "%s/bin/ffmpeg", t->dir);
+        int pp[2];
+        if (!pipe2(pp, O_CLOEXEC)) {
+            char ss[32], tt[32], vf[160];
+            snprintf(ss, sizeof ss, "%.3f", t0);
+            snprintf(tt, sizeof tt, "%.3f", dur);
+            snprintf(vf, sizeof vf, "fps=30,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d", hw, hh, hw, hh);
+            char *argv[] = {ff, "-hide_banner", "-loglevel", "error", "-ss", ss, "-i", j->vsrc, "-t", tt, "-an", "-vf", vf,
+                            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1", NULL};
+            pid_t fp = spawn(ff, argv, -1, pp[1]);
+            close(pp[1]);
+            const int fsz = hw * hh * 3;
+            uint8_t *rgb = malloc(fsz);
+            int have = 0, cap = 0;
+            while (rgb && fp > 0 && !t->quit) {
+                ssize_t k = read(pp[0], rgb + have, fsz - have);
+                if (k < 0 && errno == EINTR) continue;
+                if (k <= 0) break;
+                have += (int)k;
+                if (have < fsz) continue;
+                have = 0;
+                if (nhi == cap) {
+                    int nc = cap ? cap * 2 : 64;
+                    uint8_t **nh = realloc(hi, sizeof *hi * nc);
+                    int *ns = realloc(hsz, sizeof *hsz * nc);
+                    if (nh) hi = nh;
+                    if (ns) hsz = ns;
+                    if (!nh || !ns) break;
+                    cap = nc;
+                }
+                uint8_t *jp = NULL;
+                int jn = 0;
+                if (jpg_encode(rgb, hw, hh, 82, &jp, &jn)) break;
+                hi[nhi] = jp; hsz[nhi] = jn; nhi++;
+            }
+            free(rgb);
+            close(pp[0]);
+            pid_t kf = fp;
+            reap(&kf);
+        }
+    }
+    uint8_t **pic = calloc((size_t)nout, sizeof *pic);
+    int *psz = calloc((size_t)nout, sizeof *psz);
+    int ok = 0, low = 0, w = hw, h = hh;
+    if (pic && psz) {
+        vc_lock();
+        int lowok = !nhi && j->vc && vc_live(j->vc) && j->vc->n > 0;
+        if (lowok) { w = TV_W; h = TV_H; low = 1; }
+        for (int f = 0; f < nout && (nhi || lowok); f++) {
+            double k = f / OUT_FPS * SR;
+            double pos = j->pp.rev ? (len - 1) - k * tempo : k * tempo;
+            if (pos < 0) pos = 0;
+            if (pos > len - 1) pos = len - 1;
+            double sec = (j->voff + pos) / SR;
+            if (nhi) {
+                int ix = (int)floor((sec - t0) * 30 + 1e-6);
+                ix = clampi(ix, 0, nhi - 1);
+                pic[f] = hi[ix]; psz[f] = hsz[ix];
+            } else {
+                int ix = clampi((int)floor(sec * j->vc->fps) - j->vc->k0, 0, j->vc->n - 1);
+                pic[f] = j->vc->f[ix]; psz[f] = j->vc->sz[ix];
+            }
+        }
+        if (nhi || lowok) ok = !avi_write(j->path, pic, psz, nout, w, h, OUT_FPS, o, frames);
+        vc_unlock();
+    }
+    if (ok) { clips_done++; if (low) clips_low++; }
+    for (int i = 0; i < nhi; i++) free(hi[i]);
+    free(hi); free(hsz); free(pic); free(psz); free(o);
+}
+
+/* ---- the screen layer: one per MPC process (screen.c), showing the newest CRATE RIPPA instance's TV */
+static pthread_mutex_t g_tvmu = PTHREAD_MUTEX_INITIALIZER;
+static inst_t *g_tv;        /* the instance the TV shows */
+static int g_tv_refs, g_tv_safe;
+static double g_tv_guard_t;
+static char g_tv_guard[480];
+
+static void tv_render(void *ctx, uint32_t *out, int w, int h, int stride, float dt) {
+    (void)ctx; (void)dt;
+    static uint8_t *jb;
+    static int jcap, jlen;
+    static uint32_t img[TV_W * TV_H];
+    static const vclip_t *last_vc;
+    static int last_ix = -1, have, holding;
+    static double held_pos;
+    static unsigned seed = 12345;
+    int ix = -1, off = 0, frozen_hold = 0;
+    const vclip_t *vc = NULL;
+    pthread_mutex_lock(&g_tvmu);
+    inst_t *t = g_tv;
+    if (t) {
+        off = !t->video_on;
+        int pad = t->tv_pad;
+        double sec;
+        if (pad >= 0) {
+            vc = t->tv_vc ? t->tv_vc : t->song_vc;
+            sec = t->tv_pos / SR;
+            holding = 1;
+            held_pos = t->ppos;
+        } else if (holding && !t->playing && t->ppos == held_pos && have) {
+            frozen_hold = 1;   /* the pad has let go: its last picture stays until the record moves */
+        } else {
+            holding = 0;
+            vc = t->song_vc;
+            sec = t->ppos / SR;
+        }
+        if (!off && !frozen_hold && vc) {
+            vc_lock();
+            if (vc_live(vc)) ix = vc_frame(vc, sec, &jb, &jcap, &jlen);
+            vc_unlock();
+        }
+    }
+    pthread_mutex_unlock(&g_tvmu);
+    if (off) {   /* the set is off: a dark tube */
+        for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) out[(size_t)y * stride + x] = 0xFF0C0C0Du;
+        have = 0; last_vc = NULL; last_ix = -1;
+        return;
+    }
+    if (!frozen_hold) {
+        if (ix >= 0 && (vc != last_vc || ix != last_ix)) {
+            have = !jpg_decode_xrgb(jb, jlen, img, TV_W, TV_H);
+            last_vc = vc; last_ix = ix;
+        } else if (ix < 0) { have = 0; last_vc = NULL; last_ix = -1; }
+    }
+    tv_draw(out, w, h, stride, have ? img : NULL, TV_W, TV_H, seed);
+    seed = seed * 69069u + 1u;
+}
+
+static void tv_start_screen(inst_t *t) {   /* the host thread; g_tvmu held */
+    if (getenv("CRATE_RIPPA_NO_SCREEN") || scr_running()) return;
+    FILE *g = fopen(g_tv_guard, "w");
+    if (g) { fputs("CRATE RIPPA is starting its TV\n", g); fclose(g); }
+    g_tv_guard_t = now_s();
+    char lp[480];
+    snprintf(lp, sizeof lp, "%s/tv_log.txt", t->dir);
+    struct stat ls;
+    if (!stat(lp, &ls) && ls.st_size > 200000) unlink(lp);
+    scr_log_path(lp);
+    scr_config(0, SQ_ECO, 30, SM_AUTO);
+    scr_cb_t cb = { tv_render, NULL, NULL, NULL };
+    scr_start(&cb);
+    g_tv_safe = 0;
+}
+static void tv_attach(inst_t *t) {
+    pthread_mutex_lock(&g_tvmu);
+    g_tv = t;
+    if (g_tv_refs++ == 0) {
+        snprintf(g_tv_guard, sizeof g_tv_guard, "%s/.tv_starting", t->dir);
+        struct stat st;
+        /* crash guard: the marker lives while the TV's screen layer starts. Still there: the last start took MPC down.
+           Then no screen layer (SAFE MODE) until VIDEO is switched on again. */
+        if (!stat(g_tv_guard, &st)) { g_tv_safe = 1; unlink(g_tv_guard); }
+        else tv_start_screen(t);
+        if (scr_running()) scr_config(0, SQ_ECO, 30, SM_AUTO);
+    }
+    pthread_mutex_unlock(&g_tvmu);
+}
+static void tv_detach(inst_t *t) {
+    pthread_mutex_lock(&g_tvmu);
+    if (g_tv == t) g_tv = NULL;
+    if (--g_tv_refs == 0 && scr_running()) scr_config(0, SQ_ECO, 30, SM_OFF);   /* the hooks stay, passing everything through */
+    pthread_mutex_unlock(&g_tvmu);
+}
+static void tv_guard_check(void) {   /* the start went well: drop the marker after 20 s */
+    if (g_tv_guard_t > 0 && now_s() - g_tv_guard_t > 20) { unlink(g_tv_guard); g_tv_guard_t = 0; }
+}
+static void tv_text(inst_t *t, char *b, int n) {
+    if (g_tv_safe) { snprintf(b, n, "TV SAFE MODE: SWITCH VIDEO OFF AND ON TO TRY AGAIN"); return; }
+    if (!t->video_on) { snprintf(b, n, "VIDEO OFF"); return; }
+    int pad = t->tv_pad;
+    if (pad >= 0 && (t->tv_vc || t->song_vc)) { snprintf(b, n, "PAD %c%02d FIRES ITS CLIP", 'A' + pad / 16, pad % 16 + 1); return; }
+    pthread_mutex_lock(&t->m);
+    if (t->vstate == VS_TUNE && t->vmb > 0.05) snprintf(b, n, "TV: TUNING %.1f MB", t->vmb);
+    else snprintf(b, n, "%s", t->vmsg[0] ? t->vmsg : t->song_id[0] ? "TV" : "TV: NO SONG ON THE DECK");
+    pthread_mutex_unlock(&t->m);
 }
 
 /* ------------------------------------------------------------------ chopping */
@@ -1044,6 +1565,7 @@ static void fix_auto_ends(inst_t *t, int bank) {
     }
 }
 
+static double deck_speed(inst_t *t);
 static void make_chop(inst_t *t, int idx, int start, int end, int auto_end) {
     pad_t *p = &t->pad[idx];
     int keep_pitch = p->used ? p->pitch : 0;
@@ -1058,6 +1580,9 @@ static void make_chop(inst_t *t, int idx, int start, int end, int auto_end) {
     p->level = keep_lvl;
     p->mode = keep_mode;
     p->iso = t->iso;
+    /* the chop plays as the deck played when it was made: faster or slower, with or without key lock */
+    double sp = deck_speed(t);
+    if (fabs(sp - 1.0) > 0.0005) { p->speed = (float)sp; p->klock = t->klock; } else { p->speed = 1.0f; p->klock = 0; }
 }
 
 static int song_ok(inst_t *t) { return t->avail > SR / 2; }
@@ -1214,7 +1739,7 @@ static void voice_start(inst_t *t, int idx, float vel) {
     v->end = p->end > p->start ? p->end : len;
     v->rev = p->rev;
     v->iso = p->iso;
-    v->rate = pow(2.0, p->pitch / 12.0);
+    voice_setup(v, p);
     v->pos = v->rev ? v->end - 1 : v->start;
     v->vel = (t->vel_on ? (0.25f + 0.75f * vel * vel) : 1.0f) * p->level;
     float att = p->att < 2 ? 2 : (float)p->att;
@@ -1264,7 +1789,11 @@ static void *create(const char *data_dir) {
     pthread_cond_init(&t->net_cv, NULL);
     pthread_cond_init(&t->load_cv, NULL);
     pthread_cond_init(&t->job_cv, NULL);
+    pthread_cond_init(&t->vid_cv, NULL);
     t->dpid = t->fpid = t->gpid = -1;
+    t->vfpid = t->vgpid = -1;
+    t->video_on = 1;
+    t->tv_pad = -1;
     t->din = t->dout = -1;
     for (int i = 0; i < NPAD; i++) pad_clear(&t->pad[i]);
     t->vol = 0.8f; t->padvol = 1.0f; t->bpm = 90; t->slice = 1; t->sens = 0.5f; t->chop_by = CH_LAZY;
@@ -1294,6 +1823,8 @@ static void *create(const char *data_dir) {
     pthread_create(&t->net_th, NULL, net_main, t);
     pthread_create(&t->load_th, NULL, load_main, t);
     pthread_create(&t->job_th, NULL, job_main, t);
+    pthread_create(&t->vid_th, NULL, vid_main, t);
+    tv_attach(t);
     return t;
 }
 
@@ -1306,6 +1837,9 @@ static void destroy(void *vp) {
     if (t->fpid > 0) kill(t->fpid, SIGKILL);
     if (t->gpid > 0) kill(t->gpid, SIGKILL);
     if (t->dpid > 0) kill(t->dpid, SIGKILL);
+    if (t->vfpid > 0) kill(t->vfpid, SIGKILL);
+    if (t->vgpid > 0) kill(t->vgpid, SIGKILL);
+    pthread_cond_broadcast(&t->vid_cv);
     pthread_cond_broadcast(&t->net_cv);
     pthread_cond_broadcast(&t->load_cv);
     pthread_cond_broadcast(&t->job_cv);
@@ -1313,9 +1847,12 @@ static void destroy(void *vp) {
     pthread_join(t->net_th, NULL);
     pthread_join(t->load_th, NULL);
     pthread_join(t->job_th, NULL);
+    pthread_join(t->vid_th, NULL);
+    tv_detach(t);   /* after this the screen thread no longer looks at t */
     voices_off(t);
     pads_unref_all(t->pad);
     for (int u = 0; u < t->nundo; u++) pads_unref_all(t->undo[u]);
+    vc_free(t->song_vc);
     pthread_mutex_destroy(&t->m);
     free(t->buf); free(t->peak); free(t->odf);
     free(t);
@@ -1443,33 +1980,20 @@ static void render(void *vp, int16_t *out, int frames) {
             if (rate < -8) rate = -8;
         }
         int gran = t->klock && !scr && fabs(speed - 1.0) > 0.0005;
-        if (!gran) { t->ngr = 0; t->hopc = 0; }
-        enum { GL = 1024, HS = 256 };
-        static float win[GL];
-        static int win_ok;
-        if (!win_ok) { for (int k = 0; k < GL; k++) win[k] = 0.5f - 0.5f * cosf(6.2831853f * k / GL); win_ok = 1; }
+        if (!gran) t->dg.gran = 0;
+        else if (!t->dg.gran || fabs(t->dg.pos - pos) > 1.0) { memset(&t->dg, 0, sizeof t->dg); t->dg.gran = 1; t->dg.pos = pos; }   /* key lock starts, or the record was moved */
+        if (gran) { t->dg.rate = 1.0; t->dg.tempo = speed; }
         for (int i = 0; i < frames; i++) {
             t->pfade += (want - t->pfade) * 0.004f;
             if (pos >= avail - 2 && rate >= 0) {
                 if (t->loading) continue;   /* still downloading: wait for the data */
-                if (t->loop && !scr) { pos = t->cue < avail ? t->cue : 0; t->ngr = 0; }
+                if (t->loop && !scr) { pos = t->cue < avail ? t->cue : 0; t->dg.ngr = 0; t->dg.hopc = 0; t->dg.pos = pos; }
                 else { if (t->playing) { t->playing = 0; t->rev++; } want = 0; pos = avail - 2 > 0 ? avail - 2 : 0; continue; }
             }
             float l = 0, r = 0;
-            if (gran) {   /* time stretch: grains read at normal pitch, the grain start moves with the tempo */
-                if (t->hopc <= 0) {
-                    if (t->ngr < 6) { t->gr[t->ngr].src = pos; t->gr[t->ngr].age = 0; t->ngr++; }
-                    pos += HS * speed;
-                    t->hopc += HS;
-                }
-                t->hopc--;
-                for (int k = 0; k < t->ngr; k++) {
-                    long ix = (long)t->gr[k].src + t->gr[k].age;
-                    if (ix >= 0 && ix < avail) { float w = win[t->gr[k].age]; l += w * t->buf[2 * ix]; r += w * t->buf[2 * ix + 1]; }
-                    t->gr[k].age++;
-                }
-                for (int k = 0; k < t->ngr;) { if (t->gr[k].age >= GL) t->gr[k] = t->gr[--t->ngr]; else k++; }
-                l *= 0.5f / 32768.0f; r *= 0.5f / 32768.0f;
+            if (gran) {   /* time stretch (WSOLA): grains at normal pitch, the grain start moves with the tempo */
+                voice_read(&t->dg, t->buf, avail, &l, &r);
+                pos = t->dg.pos;
             } else {
                 fetch(t->buf, avail, pos, &l, &r);
                 pos += rate;
@@ -1496,7 +2020,7 @@ static void render(void *vp, int16_t *out, int frames) {
             float l, r;
             int done = v->rev ? (v->pos < v->start) : (v->pos >= v->end || (int)v->pos >= len - 1);
             if (done) { v->on = 0; smp_unref(v->s); v->s = NULL; continue; }
-            fetch(d, len, v->pos, &l, &r);
+            voice_read(v, d, len, &l, &r);
             if (v->stage == 0) {
                 if (v->age < v->att_n) v->env = (v->age + 1) * v->att_inc;   /* attack */
                 else v->env = v->sus + (v->env - v->sus) * v->dec_mul;     /* decay to sustain */
@@ -1511,7 +2035,6 @@ static void render(void *vp, int16_t *out, int frames) {
             iso_run(&v->f, v->iso, &l, &r);
             float g = v->env * v->vel * tail * t->padvol;
             L += l * g; R += r * g;
-            v->pos += v->rev ? -v->rate : v->rate;
         }
         /* soft clip */
         L = L > 1.5f ? 1.0f : L < -1.5f ? -1.0f : L - L * L * L * (4.0f / 27.0f);
@@ -1519,6 +2042,23 @@ static void render(void *vp, int16_t *out, int frames) {
         out[2 * n] = (int16_t)clampf(L * 32767.0f, -32768, 32767);
         out[2 * n + 1] = (int16_t)clampf(R * 32767.0f, -32768, 32767);
     }
+    tv_pick(t);
+}
+
+/* the TV follows the last pad hit while it sounds (its place in the song, the frozen pad's own picture), else the deck.
+   Called at the end of render(): only plain stores, the screen thread reads them. */
+static void tv_pick(inst_t *t) {
+    const voice_t *nv = NULL;
+    for (int k = 0; k < NVOICE; k++) {
+        const voice_t *v = &t->v[k];
+        if (!v->on || (v->s && !v->s->vc)) continue;
+        if (!nv || v->age < nv->age) nv = v;
+    }
+    if (nv) {
+        t->tv_vc = nv->s ? nv->s->vc : NULL;
+        t->tv_pos = (nv->s ? nv->s->voff : 0) + nv->pos;
+        t->tv_pad = nv->pad;
+    } else t->tv_pad = -1;
 }
 
 /* the host's transport: MPC STOP ends every sound, as it does for the rest of the project */
@@ -1658,7 +2198,9 @@ static int get_state(inst_t *t, char *o, int n) {
         if (!p->used) continue;
         PUT("p=%d|%d|%d|%d|%.3f|%d|%d|%d|%d|%d|%d|%d|%.3f|%d|%s\n", i, p->start, p->end, p->pitch, p->level, p->att, p->rel, p->mode,
             p->rev, p->iso, p->auto_end, p->dec, p->sus, p->grp, p->s ? p->s->file : "");
+        if (p->speed > 0.05f && fabs(p->speed - 1.0f) > 0.0005f) PUT("ps=%d|%.6f|%d\n", i, p->speed, p->klock);   /* 1.0.x skips this line */
     }
+    PUT("video=%d\n", t->video_on);
 #undef PUT
     return k < n ? k : n - 1;
 }
@@ -1699,6 +2241,15 @@ static void set_state(inst_t *t, const char *s) {
             t->assign = clampi(t->assign, 0, 1); t->slice = clampi(t->slice, 0, 4); t->bpm = clampi(t->bpm, 70, 170);
             t->iso = clampi(t->iso, 0, NISO - 1); t->base_note = clampi(t->base_note, 0, 127); t->sens = clampf(sens, 0, 1);
             t->vol = clampf(vol, 0, 1); t->zoom = clampi(t->zoom, 0, 1); t->cue = clampi(t->cue, 0, MAXF);
+        } else if (!strncmp(line, "ps=", 3)) {
+            int i = -1, kl = 0;
+            float sp = 1;
+            if (sscanf(line + 3, "%d|%f|%d", &i, &sp, &kl) == 3 && i >= 0 && i < NPAD && t->pad[i].used && sp > 0.2f && sp < 4.1f) {
+                t->pad[i].speed = sp;
+                t->pad[i].klock = !!kl;
+            }
+        } else if (!strncmp(line, "video=", 6)) {
+            t->video_on = atoi(line + 6) ? 1 : 0;
         } else if (!strncmp(line, "p=", 2)) {
             pad_t p;
             memset(&p, 0, sizeof p);
@@ -1727,6 +2278,17 @@ static void set_state(inst_t *t, const char *s) {
                 p.s = smp_new(d, (int)(sz / 4));
                 if (!p.s) continue;
                 cpy(p.s->file, file, sizeof p.s->file);
+                {   /* "<id>_<from>_<to>.raw": the song and where in it; its picture next to it as .vid */
+                    char b[48], *u2, *u1;
+                    cpy(b, file, sizeof b);
+                    char *dot = strrchr(b, '.');
+                    if (dot) *dot = 0;
+                    u2 = strrchr(b, '_');
+                    if (u2) { *u2 = 0; u1 = strrchr(b, '_'); if (u1) { p.s->voff = atoi(u1 + 1); *u1 = 0; if (strcmp(b, "song")) cpy(p.s->vid, b, sizeof p.s->vid); } }
+                    char vp[540];
+                    snprintf(vp, sizeof vp, "%s/pads/%.*s.vid", t->dir, (int)(strlen(file) - 4), file);
+                    p.s->vc = vc_load(vp);
+                }
                 p.start = clampi(p.start, 0, p.s->len - 1);
                 p.end = clampi(p.end, p.start + 1, p.s->len);
             }
@@ -1831,12 +2393,20 @@ static void export_pads(inst_t *t) {
     int used = 0;
     for (int i = 0; i < NPAD; i++) if (t->pad[i].used) used++;
     if (!used) { set_status(t, "NO CHOPS TO EXPORT"); return; }
-    char name[64], root[300] = "", dir[460];
+    char name[64], root[300] = "", dir[460], docs[300] = "";
     safe_name(name, sizeof name, t->song_title[0] ? t->song_title : "chops");
     /* Gen1 MPC and Force: /sdcard; Gen2: /nvme (Live III, XL) or /storage (One G2, Key 37 G2) */
     const char *roots[] = {"/sdcard/MPC Documents", "/sdcard/Force Documents", "/nvme/MPC Documents", "/storage/MPC Documents", NULL};
     struct stat st;
-    for (int i = 0; roots[i]; i++) if (!stat(roots[i], &st) && S_ISDIR(st.st_mode)) { snprintf(root, sizeof root, "%s/CRATE RIPPA", roots[i]); break; }
+    for (int i = 0; roots[i]; i++) if (!stat(roots[i], &st) && S_ISDIR(st.st_mode)) { snprintf(root, sizeof root, "%s/CRATE RIPPA", roots[i]); cpy(docs, roots[i], sizeof docs); break; }
+    if (getenv("CRATE_RIPPA_DOCS")) { cpy(docs, getenv("CRATE_RIPPA_DOCS"), sizeof docs); snprintf(root, sizeof root, "%s/CRATE RIPPA", docs); }
+    /* EXPORT KIT: every chop as a clip too, where JF VIZ imports by itself (MPC Documents/JF VIZ/Clips, one folder level) */
+    char clipdir[420] = "", stamp[32];
+    {
+        time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+        strftime(stamp, sizeof stamp, "%Y-%m-%d %H%M%S", &tm);
+        if (docs[0]) { snprintf(clipdir, sizeof clipdir, "%s/JF VIZ/Clips/CRATE RIPPA", docs); mkdirs(clipdir); }
+    }
     if (!root[0]) snprintf(root, sizeof root, "%s/exports", t->dir);
     snprintf(dir, sizeof dir, "%s/%s", root, name);
     for (int k = 2; !stat(dir, &st) && k < 100; k++) snprintf(dir, sizeof dir, "%s/%s %d", root, name, k);   /* never overwrite */
@@ -1863,7 +2433,30 @@ static void export_pads(inst_t *t) {
         j->pp.s = NULL;
         j->pp.start = 0;
         j->pp.end = s1 - s0;
+        /* the clip job: the same sound, and where its picture is (the song's video file, or the chop's own frames) */
+        struct job *c = NULL;
+        const char *vid = p->s ? p->s->vid : t->song_id;
+        vclip_t *low = p->s ? p->s->vc : t->song_vc;
+        char vsrc[540] = "";
+        if (vid[0]) snprintf(vsrc, sizeof vsrc, "%s/cache/%s.vid", t->dir, vid);
+        int has_file = vsrc[0] && !stat(vsrc, &st);
+        if (clipdir[0] && (has_file || low) && (c = calloc(1, sizeof *c))) {
+            c->kind = JOB_CLIP;
+            snprintf(c->path, sizeof c->path, "%s/CRATE RIPPA - CHOP - %.40s - %s - %c%02d.avi", clipdir, name, stamp, 'A' + i / 16, i % 16 + 1);
+            c->d = malloc((size_t)(s1 - s0) * 4);
+            if (c->d) memcpy(c->d, o, (size_t)(s1 - s0) * 4);
+            c->len = s1 - s0;
+            c->pp = j->pp;
+            c->voff = (p->s ? p->s->voff : 0) + s0;
+            if (has_file) cpy(c->vsrc, vsrc, sizeof c->vsrc);
+            if (low) {
+                int a = (int)floor(c->voff / (double)SR * TV_FPS) - 2, b = (int)ceil((c->voff + c->len) / (double)SR * TV_FPS) + 2;
+                c->vc = vc_slice(low, a, b);
+            }
+            if (!c->d) { vc_free(c->vc); free(c); c = NULL; }
+        }
         job_add(t, j);
+        if (c) job_add(t, c);
         n++;
     }
     struct job *j = calloc(1, sizeof *j);
@@ -2008,6 +2601,25 @@ static void set_param(void *vp, const char *key, const char *val) {
     }
     if (is(key, "prange")) { t->prange = clampi((int)lroundf(f), 0, 3); bump(t); return; }
     if (is(key, "klock")) { t->klock = on; bump(t); return; }
+    if (is(key, "video")) {   /* the TV: VIDEO OFF stops downloading and decoding; ON again also retries after a SAFE MODE start */
+        if (on == t->video_on) return;
+        t->video_on = on;
+        if (on && g_tv_safe) { pthread_mutex_lock(&g_tvmu); tv_start_screen(t); pthread_mutex_unlock(&g_tvmu); }
+        if (!on) { pthread_mutex_lock(&t->m); if (t->vfpid > 0) kill(t->vfpid, SIGKILL); if (t->vgpid > 0) kill(t->vgpid, SIGKILL); pthread_mutex_unlock(&t->m); }
+        pthread_mutex_lock(&t->m);
+        t->vid_req = 1;
+        pthread_cond_signal(&t->vid_cv);
+        pthread_mutex_unlock(&t->m);
+        bump(t);
+        return;
+    }
+    if (is(key, "spd")) {   /* the chop's own speed: back to the original, or (at 1:1) the deck's speed now */
+        if (!on || !sp->used) return;
+        if (sp->speed > 0.05f && fabs(sp->speed - 1.0f) > 0.0005f) { sp->speed = 1.0f; sp->klock = 0; }
+        else { double d = deck_speed(t); if (fabs(d - 1.0) > 0.0005) { sp->speed = (float)d; sp->klock = t->klock; } }
+        bump(t);
+        return;
+    }
     if (is(key, "jog")) {   /* the finger on the record */
         int v = (int)(clampf(f, 0, 1) * 1000 + 0.5f);
         long long ms = now_ms();
@@ -2171,7 +2783,15 @@ static int get_param(void *vp, const char *key, char *b, int n) {
     pad_t *sp = &t->pad[t->sel];
     if (n < 2) return 0;
     if (is(key, "state")) return get_state(t, b, n);
-    if (is(key, "display_rev")) return put(b, n, "%u", t->rev);
+    if (is(key, "display_rev")) { tv_guard_check(); return put(b, n, "%u", t->rev); }
+    if (is(key, "tv_txt")) { tv_text(t, b, n); return (int)strlen(b); }
+    if (is(key, "video")) return put(b, n, "%d", t->video_on);
+    if (is(key, "spd_txt")) {
+        if (!sp->used) return put(b, n, "SPD -");
+        if (!(sp->speed > 0.05f) || fabs(sp->speed - 1.0f) <= 0.0005f) return put(b, n, "SPD 1:1");
+        double pc = (sp->speed - 1.0) * 100.0;
+        return put(b, n, "SPD %+.*f%%%s", fabs(pc) < 10 ? 1 : 0, pc, sp->klock ? " KL" : "");
+    }
     /* the result rows */
     if (key[0] == 'r' && isdigit((unsigned char)key[1])) {
         int i = t->top + atoi(key + 1) - 1;
