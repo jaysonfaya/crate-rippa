@@ -1075,7 +1075,11 @@ static void cache_trim(inst_t *t) {
         for (int i = 1; i < n; i++) if (e[i].m < e[o].m) o = i;
         char p[540];
         snprintf(p, sizeof p, "%s/%s", cd, e[o].n);
-        if (strcmp(e[o].n, "") && !strstr(p, t->song_id[0] ? t->song_id : "\x01")) unlink(p);
+        if (strcmp(e[o].n, "") && !strstr(p, t->song_id[0] ? t->song_id : "\x01")) {
+            unlink(p);
+            char *x = strstr(p, ".raw");   /* its picture goes with it */
+            if (x && (size_t)(x - p) + 5 < sizeof p) { strcpy(x, ".vid"); unlink(p); strcat(p, ".part"); unlink(p); }
+        }
         e[o] = e[--n];
     }
 }
