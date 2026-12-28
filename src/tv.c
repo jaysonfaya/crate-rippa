@@ -207,6 +207,21 @@ int jpg_decode_xrgb(const uint8_t *jpg, int n, uint32_t *out, int w, int h) {
     return 0;
 }
 
+int jpg_decode_any(const uint8_t *jpg, int n, uint32_t *out, int cap, int *w, int *h) {
+    int iw, ih, ch;
+    uint8_t *p = stbi_load_from_memory(jpg, n, &iw, &ih, &ch, 3);
+    if (!p) return -1;
+    if (iw < 2 || ih < 2 || (long)iw * ih > cap) { stbi_image_free(p); return -1; }
+    for (int i = 0; i < iw * ih; i++) out[i] = 0xFF000000u | (uint32_t)p[3 * i] << 16 | (uint32_t)p[3 * i + 1] << 8 | p[3 * i + 2];
+    stbi_image_free(p);
+    *w = iw; *h = ih;
+    return 0;
+}
+int jpg_size(const uint8_t *jpg, int n, int *w, int *h) {
+    int ch;
+    return stbi_info_from_memory(jpg, n, w, h, &ch) ? 0 : -1;
+}
+
 /* ------------------------------------------------------------------ the glass */
 void tv_draw(uint32_t *out, int w, int h, int stride, const uint32_t *img, int iw, int ih, unsigned seed) {
     for (int y = 0; y < h; y++) {

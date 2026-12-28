@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 #define TV_FPS 15.0f       /* frames a second kept for the TV */
-#define TV_W 192           /* their size: 16:10, the shape of the TV's glass */
-#define TV_H 120
+#define TV_W 256           /* their size: 16:10, the shape of the TV's glass (1.1: 192 x 120; those still decode) */
+#define TV_H 160
 
 typedef struct vclip {
     struct vclip *next;    /* the list of live clips (vc_lock) */
@@ -32,6 +32,8 @@ int vc_frame(const vclip_t *c, double sec, uint8_t **buf, int *cap, int *len);
 
 int jpg_encode(const uint8_t *rgb, int w, int h, int quality, uint8_t **out, int *n);   /* malloc'd JPEG */
 int jpg_decode_xrgb(const uint8_t *jpg, int n, uint32_t *out, int w, int h);             /* exactly w x h or fails */
+int jpg_decode_any(const uint8_t *jpg, int n, uint32_t *out, int cap, int *w, int *h);    /* any size up to cap pixels */
+int jpg_size(const uint8_t *jpg, int n, int *w, int *h);
 
 /* the TV's glass: img (iw x ih XRGB, may be NULL = no signal) into out (w x h), with scan lines and a soft vignette;
  * no signal shows snow */

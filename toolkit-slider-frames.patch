@@ -1,0 +1,61 @@
+diff --git a/tools/shadow_skin.py b/tools/shadow_skin.py
+index 3fcf8990..9bb37df7 100644
+--- a/tools/shadow_skin.py
++++ b/tools/shadow_skin.py
+@@ -914,9 +914,12 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
+                 radii.add((r, lid))
+                 vs_ = float(w.get("vs") or 30)
+                 key = "shKnobSide%d%s_v%d_%dx%d" % (r, sfx, vs_, bw_, bh_)
+-                defs.setdefault(key, _local(key, [_action("Mouse Down", "Q-Link"),
+-                                                  _action("Double Click", "Show Overlay", "knob overlay"),
+-                                                  _action("Enter Pressed", "Show Overlay", "knob overlay")], [
++                acts = [_action("Mouse Down", "Q-Link")]
++                if str(w.get("overlay", "1")) != "0":   # overlay=0: no knob overlay on a double tap (a swipe area)
++                    acts += [_action("Double Click", "Show Overlay", "knob overlay"), _action("Enter Pressed", "Show Overlay", "knob overlay")]
++                else:
++                    key += "_nov"
++                defs.setdefault(key, _local(key, acts, [
+                     _focus(bw_, bh_),
+                     _sub("Knob", {"version": 5, "knobType": "FilmStrip", "filmStrip": "sh_knob_r%d%s.png" % (r, sfx),
+                                   "numFrames": ROT_FRAMES, "invert": False, "dragOrientation": "Vertical",
+@@ -947,9 +950,12 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
+                 ink, dim = w.get("ink") or INK, w.get("ink_dim") or INK_DIM   # per-control label colours (ink=, ink_dim=)
+                 key = "shKnob%d%s%s%s" % (r, sfx, ("_ls%g" % LABEL_SCALE) if LABEL_SCALE != 1.0 else "",
+                                           "_c%s%s" % (ink, dim) if (ink, dim) != (INK, INK_DIM) else "") + text_sfx(w, cw)
+-                defs.setdefault(key, _local(key, [_action("Mouse Down", "Q-Link"),
+-                                                  _action("Double Click", "Show Overlay", "knob overlay"),
+-                                                  _action("Enter Pressed", "Show Overlay", "knob overlay")], [
++                acts = [_action("Mouse Down", "Q-Link")]
++                if str(w.get("overlay", "1")) != "0":   # overlay=0: no knob overlay on a double tap (a swipe area)
++                    acts += [_action("Double Click", "Show Overlay", "knob overlay"), _action("Enter Pressed", "Show Overlay", "knob overlay")]
++                else:
++                    key += "_nov"
++                defs.setdefault(key, _local(key, acts, [
+                     _focus(cw, ch),
+                     _sub("Knob", {"version": 5, "knobType": "FilmStrip", "filmStrip": "sh_knob_r%d%s.png" % (r, sfx),
+                                   "numFrames": ROT_FRAMES, "invert": False, "dragOrientation": "Vertical",
+@@ -1039,7 +1045,7 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
+                 sw_, sh_ = w["w"], w["h"]
+                 vert = kind == "slider_v"
+                 img = "sh_%s_%dx%d%s" % (kind, sw_, sh_, sfx)
+-                nfr = strip_frames(sh_)
++                nfr = strip_frames(sh_, int(w["frames"]) if w.get("frames") else FRAMES)   # frames=: fewer pictures (an invisible touch area)
+                 img += "_f%d" % nfr if nfr != FRAMES else ""
+                 sliders.add((img, sw_, sh_, vert, lid, nfr))
+                 # as stock skins (Electric slider_distance 250x6969 = 101 frames of 69): frames of the slider's own
+@@ -1055,9 +1061,12 @@ def build(layout_path, params, skin_dir, art_bin, png_from_ppm):
+                 ch = value_y + value_h + 6
+                 key = "shSlider_%s_%dx%d%s%s%s" % ("v" if vert else "h", sw_, sh_, sfx, text_sfx(w, cw),
+                                                     ("_ls%g" % LABEL_SCALE) if SCALE_NAMES and LABEL_SCALE != 1.0 else "")
+-                defs.setdefault(key, _local(key, [_action("Mouse Down", "Q-Link"),
+-                                                  _action("Double Click", "Show Overlay", "knob overlay"),
+-                                                  _action("Enter Pressed", "Show Overlay", "knob overlay")], [
++                acts = [_action("Mouse Down", "Q-Link")]
++                if str(w.get("overlay", "1")) != "0":   # overlay=0: no knob overlay on a double tap (a swipe area)
++                    acts += [_action("Double Click", "Show Overlay", "knob overlay"), _action("Enter Pressed", "Show Overlay", "knob overlay")]
++                else:
++                    key += "_nov"
++                defs.setdefault(key, _local(key, acts, [
+                     _focus(cw, ch),
+                     _sub("Knob", {"version": 5, "knobType": "FilmStrip", "filmStrip": img + ".png",
+                                   "numFrames": nfr, "invert": False,
