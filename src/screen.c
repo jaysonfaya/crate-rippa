@@ -59,6 +59,9 @@ static struct {
     uint32_t ov_plane; int ov_scale_ok; int ov_shown; dumb_t ov[2]; int ov_cur; int ov_x, ov_y, ov_w, ov_h; double ov_check;
     /* overlay guard (Live III): MPC's own commits may switch our layer off; the hook puts it back in each of them */
     uint32_t ovp[10]; int ov_guard; uint32_t ov_src_w, ov_src_h, ov_fb; int steals; double steal_t0; int auto_rp; unsigned guarded;
+    /* sharing the display with JF CORE (JF LOOPER, JF SPUREN, widgets) and other overlays: never take a layer that is in use,
+       never fight for one, stay under JF CORE's layer, no REPLACE, no hook into MPC's commits */
+    int polite; uint32_t foreign[16]; int n_foreign;
     /* replace */
     dumb_t rp[2]; int rp_cur, rp_active; uint32_t rp_front; uint32_t *snap; uint32_t snap_seq;
     /* status */
@@ -336,21 +339,52 @@ static void ov_props(uint32_t plane) {
             /* the layer must lie on top of MPC's picture: some displays put a free layer underneath by default */
             int imm = (gp.flags & 4) != 0;
             jlog("screen: plane %u zpos %lld (range %lld..%lld%s)", plane, (long long)vals[i], (long long)rv[0], (long long)rv[1], imm ? ", fixed" : "");
-            if (!imm && rv[1] > (uint64_t)vals[i]) {
-                struct jdrm_obj_set_prop sp = { rv[1], props[i], plane, JDRM_OBJECT_PLANE };
+            uint64_t want = rv[1];
+            if (S.polite && rv[1] > rv[0] + 1) want = rv[1] - 1;   /* JF CORE sits at the top: one under it, still over MPC's picture */
+            if (!imm && want != (uint64_t)vals[i] && (want > (uint64_t)vals[i] || S.polite)) {
+                struct jdrm_obj_set_prop sp = { want, props[i], plane, JDRM_OBJECT_PLANE };
                 int r = xioctl(S.fd, JDRM_OBJ_SETPROPERTY, &sp);
-                jlog("screen: zpos -> %lld %s", (long long)rv[1], r ? strerror(errno) : "ok");
+                jlog("screen: zpos -> %lld %s", (long long)want, r ? strerror(errno) : "ok");
             }
         }
     }
 }
+
+/* JF CORE in this process? (LD_PRELOAD add-in; it draws its own layer and keeps it in MPC's commits) */
+static int jfcore_present(void) {
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    char line[512]; int yes = 0;
+    while (!yes && fgets(line, sizeof line, f)) if (strstr(line, "jfcore")) yes = 1;
+    fclose(f);
+    return yes;
+}
+/* the layer JF CORE took (its log: "freie Ebene N"), so we never pick it even while JF CORE has it hidden */
+static uint32_t jfcore_plane(void) {
+    const char *paths[] = { "/data/jf-addins/log.txt", "/nvme/.jf-addins/log.txt", NULL };
+    uint32_t pl = 0;
+    for (int i = 0; paths[i] && !pl; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        if (fseek(f, 0, SEEK_END) == 0) { long n = ftell(f); fseek(f, n > 262144 ? n - 262144 : 0, SEEK_SET); }
+        char line[600];
+        while (fgets(line, sizeof line, f)) { char *q = strstr(line, "freie Ebene "); if (q) { unsigned v = 0; if (sscanf(q + 12, "%u", &v) == 1 && v) pl = v; } }
+        fclose(f);
+    }
+    return pl;
+}
+static int is_foreign(uint32_t id) { for (int i = 0; i < S.n_foreign; i++) if (S.foreign[i] == id) return 1; return 0; }
+static void add_foreign(uint32_t id) { if (id && !is_foreign(id) && S.n_foreign < 16) S.foreign[S.n_foreign++] = id; }
 
 static int find_overlay(void) {
     uint32_t ids[16];
     struct jdrm_plane_res pr; memset(&pr, 0, sizeof pr); pr.plane_id_ptr = (uintptr_t)ids; pr.count_planes = 16;
     if (xioctl(S.fd, JDRM_GETPLANERESOURCES, &pr)) { err("GETPLANERESOURCES: %s", strerror(errno)); return 0; }
     uint32_t best = 0;
-    for (unsigned i = 0; i < pr.count_planes && i < 16; i++) {
+    unsigned np = pr.count_planes < 16 ? pr.count_planes : 16;
+    for (unsigned ii = 0; ii < np; ii++) {
+        unsigned i = S.polite ? np - 1 - ii : ii;   /* polite: from the other end than JF CORE, which takes the first free one */
+        if (is_foreign(ids[i])) continue;
         uint32_t fmts[64];
         struct jdrm_get_plane gp; memset(&gp, 0, sizeof gp); gp.plane_id = ids[i]; gp.format_type_ptr = (uintptr_t)fmts; gp.count_format_types = 64;
         if (xioctl(S.fd, JDRM_GETPLANE, &gp)) continue;
@@ -615,11 +649,18 @@ static void *thread_main(void *arg) {
             if (S.ready) { fbmap_t *m = map_fb(S.mpc_fb); if (m) { S.fbw = m->w; S.fbh = m->h; } else S.ready = 0; }
             if (!S.ready) { S.fail_until = (int)t + 3; continue; }
             S.orient = S.fbw > S.fbh ? 0 : 1;
+            S.polite = jfcore_present();
+            if (S.polite) {
+                uint32_t jp = jfcore_plane();
+                add_foreign(jp);
+                if (S.mode == SM_REPLACE) S.mode = SM_AUTO;   /* never draw into MPC's picture next to JF CORE */
+                jlog("screen: JF CORE runs here (its layer %u): sharing the display, no REPLACE, no hook", jp);
+            }
             if (S.mode != SM_REPLACE) find_overlay();
 #ifdef __aarch64__
             /* Live III: MPC commits its whole display state, which can switch a foreign layer off at every frame (the
                picture flickers, the green key shows). The hook keeps our layer in those commits. */
-            if (S.mode != SM_REPLACE && S.ov_plane && !S.rp_hooked) install_drm_hook();
+            if (S.mode != SM_REPLACE && S.ov_plane && !S.rp_hooked && !S.polite) install_drm_hook();
             S.ov_guard = S.rp_hooked;
 #endif
             jlog("screen: DRM fd %d, crtc %d (%d Hz), MPC frame %ux%u, overlay plane %u", S.fd, S.crtc_id, S.hz, S.fbw, S.fbh, S.ov_plane);
@@ -680,9 +721,19 @@ static void *thread_main(void *arg) {
                 S.ov_check = t;
                 struct jdrm_get_plane gp; memset(&gp, 0, sizeof gp); gp.plane_id = S.ov_plane;
                 if (!xioctl(S.fd, JDRM_GETPLANE, &gp) && gp.fb_id != d->fb) {
+                    if (gp.fb_id) {
+                        /* someone else shows a picture on this layer (JF CORE, another plugin): never fight, take another one */
+                        jlog("screen: layer %u is in use by someone else (picture %u): moving off it", S.ov_plane, gp.fb_id);
+                        add_foreign(S.ov_plane);
+                        dumb_free(d);
+                        pthread_mutex_lock(&S.mu); S.ov_shown = 0; pthread_mutex_unlock(&S.mu);
+                        S.ov_plane = 0; S.steals = 0;
+                        if (!find_overlay()) { err("no free display layer (JF CORE and others use them): TV paused"); usleep(500000); }
+                        continue;
+                    }
                     need = 1;
                     if (t - S.steal_t0 > 2) { S.steal_t0 = t; S.steals = 0; }
-                    if (++S.steals >= 6 && S.mode == SM_AUTO) {
+                    if (++S.steals >= 6 && S.mode == SM_AUTO && !S.polite) {
                         /* MPC keeps taking the layer back: draw into MPC's own picture instead */
                         jlog("screen: MPC switched the overlay off %d times in 2 s (guarded %u): AUTO uses REPLACE", S.steals, S.guarded);
                         ov_hide(); dumb_free(d); S.auto_rp = 1; continue;
@@ -721,7 +772,13 @@ static void *thread_main(void *arg) {
             if (atomic_fb(d->fb)) { err("own commit refused: %s", strerror(errno)); rp_stop(); S.mode = SM_OFF; continue; }
             S.rp_cur ^= 1; S.active_mode = SM_REPLACE;
         } else {
-            err(S.mode == SM_REPLACE || S.auto_rp ? "REPLACE: waiting for MPC to draw" : "no free display layer: set SCREEN to REPLACE");
+            if (S.mode != SM_REPLACE && !S.auto_rp) {   /* no layer: look again now and then (one may come free), never take MPC's picture */
+                static double last_try;
+                if (t - last_try > 2.0) { last_try = t; if (find_overlay()) continue; }
+                err(S.polite ? "no free display layer (JF CORE uses it): TV paused" : "no free display layer");
+                usleep(200000); continue;
+            }
+            err("REPLACE: waiting for MPC to draw");
             usleep(200000); continue;
         }
         double t3 = now();

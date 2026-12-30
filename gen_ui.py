@@ -13,7 +13,7 @@ IMG = OUT + "/images"
 os.makedirs(IMG, exist_ok=True)
 for f in ("dog_logo.png", "jf_gold.png"):
     shutil.copy(OUT + "/" + f, IMG + "/" + f)
-VERSION_TXT = "1.2.1"
+VERSION_TXT = "1.2.2"
 ROWS, WCOLS, WLEV, NEV, NPLAT_ = 7, 80, 24, 32, 24
 VROWS, RW, RH, RG, RTOP, RCX = 5, 396, 46, 4, 222, 745
 SWX, SWW = 984, 84   # the swipe strip right of the list (centre x, width)   # 1.2: the rows on screen (plugin y of the first, width, height, gap)
@@ -654,7 +654,7 @@ ro_("ytdlp_txt", 1080, Y(592), 340, 30, 22, "cfcbc0", "center")
 btn("ytdlp_update", 1130, Y(548), 240, 56, "ytdlp")
 open(OUT + "/layout.conf", "w").write("\n".join(Lc) + "\n")
 
-json.dump({"name": "Crate Rippa", "vendor": "JJ DA PLUG", "uid": "JJcR", "version": 1201, "so": "jj_craterippa.so", "params": "params.json",
+json.dump({"name": "Crate Rippa", "vendor": "JJ DA PLUG", "uid": "JJcR", "version": 1202, "so": "jj_craterippa.so", "params": "params.json",
            "layout": "layout.conf", "art": "html", "targets": ["armv7", "aarch64"],
            "defines": {"PARAM_TEXT_MAX": 128, "HAS_DISPLAY_REV": 1, "HAS_SONG_POS": 1, "HAS_LFO_BPM": 1, "MODULE_SUBDIR": "\"craterippa\""},
            "build": {"root": ".", "sources": ["engine.c", "src/tv.c", "src/screen.c", "src/hook.c"], "cflags": ["-O2", "-Wno-format-truncation"],

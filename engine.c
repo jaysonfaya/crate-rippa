@@ -41,7 +41,7 @@ static void tv_pick(struct inst *t);
 static void *ui_main(void *arg);
 static int row_hl(struct inst *t);
 
-#define VERSION "1.2.1"
+#define VERSION "1.2.2"
 #define SR 44100
 #define MAX_SEC 600
 #define MAXF (SR * MAX_SEC)
