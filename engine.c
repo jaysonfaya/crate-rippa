@@ -41,7 +41,7 @@ static void tv_pick(struct inst *t);
 static void *ui_main(void *arg);
 static int row_hl(struct inst *t);
 
-#define VERSION "1.2.0"
+#define VERSION "1.2.1"
 #define SR 44100
 #define MAX_SEC 600
 #define MAXF (SR * MAX_SEC)
@@ -2380,10 +2380,12 @@ static void do_search(inst_t *t) {
 }
 
 #define SW_GAP 0.22    /* s without a value: the finger has let go */
-#define SW_MOVE 0.045  /* moved this far (of the list's height): a swipe, not a tap */
+#define SW_MOVE 0.02   /* moved this far: the list follows */
+#define SW_GAIN 2.0    /* rows per strip height x this: the whole strip = 10 rows, half of it (where a touch starts) = 5 */
 static void row_tap(inst_t *t, int row);
 /* which rows light up: the one under the finger (a tap about to happen), the song on the deck */
 static int row_hl(inst_t *t) {
+    return 0;   /* 1.2.1: no row lights (the rows are buttons again; less redrawing) */
     int m = 0;
     if (t->sw_live && !t->sw_moved) m |= 1 << t->sw_row;
     if (t->song_id[0]) for (int r = 0; r < ROWS; r++) {
@@ -2402,7 +2404,7 @@ static void *ui_main(void *arg) {
         pthread_mutex_lock(&t->m);
         if (t->sw_live && nw - t->sw_last > SW_GAP) {
             t->sw_live = 0;
-            if (!t->sw_moved) tap = t->sw_row;
+            if (!t->sw_moved) { /* 1.2.1: a touch on the strip is not a tap: the rows are buttons again */ }
             else if (fabs(t->sw_vel) > 6 && nw - t->sw_last < SW_GAP + 0.05) t->sw_vt = nw;   /* fling */
             else t->sw_vel = 0;
             t->rev++;
@@ -2672,12 +2674,12 @@ static void set_param(void *vp, const char *key, const char *val) {
             t->sw_row = clampi((int)((1.0 - v) * ROWS), 0, ROWS - 1);
         } else {
             double dt = nw - t->sw_last;
-            if (dt > 0.004) { double inst = (v - t->sw_v) * ROWS / dt; t->sw_vel = t->sw_vel * 0.5 + inst * 0.5; }
+            if (dt > 0.004) { double inst = (v - t->sw_v) * ROWS * SW_GAIN / dt; t->sw_vel = t->sw_vel * 0.5 + inst * 0.5; }
         }
         t->sw_last = nw; t->sw_v = v;
         if (!t->sw_moved && fabs(v - t->sw_v0) > SW_MOVE) t->sw_moved = 1;
         if (t->sw_moved) {
-            int top = clampi(t->sw_top0 + (int)lround((v - t->sw_v0) * ROWS), 0, maxtop);
+            int top = clampi(t->sw_top0 + (int)lround((v - t->sw_v0) * ROWS * SW_GAIN), 0, maxtop);
             if (top != t->top) { t->top = top; t->rev++; }
         }
         pthread_mutex_unlock(&t->m);

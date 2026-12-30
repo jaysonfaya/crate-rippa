@@ -13,9 +13,10 @@ IMG = OUT + "/images"
 os.makedirs(IMG, exist_ok=True)
 for f in ("dog_logo.png", "jf_gold.png"):
     shutil.copy(OUT + "/" + f, IMG + "/" + f)
-VERSION_TXT = "1.2"
+VERSION_TXT = "1.2.1"
 ROWS, WCOLS, WLEV, NEV, NPLAT_ = 7, 80, 24, 32, 24
-VROWS, RW, RH, RG, RTOP, RCX = 5, 430, 46, 4, 222, 762   # 1.2: the rows on screen (plugin y of the first, width, height, gap)
+VROWS, RW, RH, RG, RTOP, RCX = 5, 396, 46, 4, 222, 745
+SWX, SWW = 984, 84   # the swipe strip right of the list (centre x, width)   # 1.2: the rows on screen (plugin y of the first, width, height, gap)
 NISO = ["FULL MIX", "NO VOCALS", "VOCAL BAND", "BASS", "KICK + HATS", "NO BASS", "HIGHS"]
 INK, BLK, GOLD, PINK, DIM2 = "#f4f1ea", "#0e0e0f", "#ffb52e", "#ff6b8a", "#3a3834"
 
@@ -356,6 +357,7 @@ for on in (False, True):
     fill, stroke = (("#3a2606", GOLD) if on else (BLK, INK))
     svg("row" + ("_on" if on else ""), 670, 44, sk_rect(3, 3, 663, 37, 10, fill, stroke, 2.8))
     svg("rown" + ("_on" if on else ""), 446, 44, sk_rect(3, 3, 439, 37, 10, fill, stroke, 2.8))
+    svg("rowb" + ("_on" if on else ""), RW, RH, sk_rect(3, 3, RW - 7, RH - 7, 10, fill, stroke, 3))
     svg("field" + ("_on" if on else ""), 470, 56, sk_rect(3, 3, 463, 49, 12, "#000", GOLD if not on else INK, 3))
 for nm, on in (("pad", False), ("pad_on", True)):
     sh = '<path d="%s" fill="#2c2b28"/>' % smooth(rr_pts(8, 9, 130, 54, 12))
@@ -370,8 +372,17 @@ def row_strip(name, w, h):   # a result row, 2 frames: plain, lit (under the fin
     d.rounded_rectangle([w + 2, 2, 2 * w - 3, h - 3], radius=10, fill=(74, 50, 10, 255), outline=(255, 181, 46, 255), width=4)
     im.save(IMG + "/" + name)
 row_strip("rowlit.png", RW, RH)
-Image.new("RGBA", (RW, 12), (0, 0, 0, 0)).save(IMG + "/clr_vthumb.png")
-Image.new("RGBA", (RW, RH * VROWS + RG * (VROWS - 1)), (0, 0, 0, 0)).save(IMG + "/clr_vtrack.png")
+def swipe_track(name, w, h):   # the swipe strip: a ribbed rubber band with arrows, so it reads as "drag here"
+    im = Image.new("RGBA", (w, h), (0, 0, 0, 0)); d = ImageDraw.Draw(im)
+    d.rounded_rectangle([3, 3, w - 4, h - 4], radius=16, fill=(30, 29, 27, 255), outline=(255, 181, 46, 255), width=4)
+    for y in range(44, h - 44, 12): d.line([(18, y), (w - 19, y)], fill=(92, 88, 80, 255), width=4)
+    cx = w // 2
+    d.polygon([(cx, 12), (cx - 16, 34), (cx + 16, 34)], fill=(255, 181, 46, 255))
+    d.polygon([(cx, h - 12), (cx - 16, h - 34), (cx + 16, h - 34)], fill=(255, 181, 46, 255))
+    im.save(IMG + "/" + name)
+LISTH = VROWS * RH + RG * (VROWS - 1)
+swipe_track("swipe_track.png", SWW, LISTH)
+Image.new("RGBA", (SWW, 12), (0, 0, 0, 0)).save(IMG + "/clr_vthumb.png")
 pair("dynw", 300, 50, "", 1)
 for k, w, h, l, sz, kind in (("search", 120, 56, "SEARCH", 32, "silver"), ("history", 120, 56, "HISTORY", 28, "rubber"),
                              ("startstop", 160, 56, "START / STOP", 28, "silver"), ("cue", 100, 56, "CUE", 34, "rubber"),
@@ -477,7 +488,7 @@ info = [("CRATE RIPPA  V" + VERSION_TXT, 44, GOLD), ("CREATOR: JJ DA PLUG", 28, 
         ("YOUTUBE ON A TURNTABLE: SEARCH, SCRATCH, CHOP TO 64 PADS, EXPORT THE KIT.", 22, "#e6e2d8"),
         ("JJ VISION: THE TV PLAYS THE VIDEO. A PAD FIRES ITS OWN CLIP. FULL = WHOLE SCREEN,", 22, "#e6e2d8"),
         ("TAP THE SCREEN TO GO BACK. THE PADS KEEP PLAYING.", 22, "#e6e2d8"), ("", 0, 0),
-        ("PLAYER: SWIPE THE LIST WITH A FINGER, TAP A ROW TO LOAD IT.", 22, "#e6e2d8"),
+        ("PLAYER: TAP A TITLE TO LOAD IT. SWIPE THE STRIP NEXT TO THE LIST TO SCROLL.", 22, "#e6e2d8"),
         ("CHOP: EVERY CHOP KEEPS ITS SPEED AND SITS IN MUTE GROUP 1.", 22, "#e6e2d8"),
         ("WAVE: START, END, ENVELOPE, PITCH, MUTE GROUP, SPD.", 22, "#e6e2d8"),
         ("EXPORT KIT: WAVS TO MPC DOCUMENTS/CRATE RIPPA, CLIPS TO JF VIZ.", 22, "#e6e2d8"), ("", 0, 0),
@@ -517,7 +528,7 @@ Y = lambda v: v + 86   # plugin y -> layout y
 KBH = "kb:off"
 
 # ---- PLAYER: the turntable (left), the search, the list (swiped with a finger) and the TV (right), the mix knobs
-tab("PLAYER", "lbl_player", "vol,padvol,deck_pitch,scroll")
+tab("PLAYER", "lbl_player", "vol,padvol,deck_pitch")
 add("meter cx=175 cy=345 w=250 h=250 key=plat strip=images/platter.png frames=%d when=%s" % (NPLAT, KBH))
 add("slider_v cx=492 cy=%d w=50 h=170 label=\"\" key=deck_pitch look=fader ns=0 vs=0 bw=56 when=%s" % (Y(330), KBH))
 ro_("pitch_txt", 470, Y(452), 90, 30, 24, "ffb52e", "center", "bold", KBH)
@@ -531,14 +542,11 @@ seg("find", 1106, Y(140), 96, 52, KBH)
 ro_("res_head", 742, Y(196), 400, 30, 22, "cfcbc0", "left", "semibold", KBH)
 btn("search", 1078, Y(198), 120, 52, "search2", KBH)
 btn("history", 1202, Y(198), 112, 52, "history2", KBH)
-# the rows: a lit/plain picture each (rh), the text over it, and one invisible slider over all of them that takes the finger
+# the rows: buttons again (1.2.1: tap a title to load it); the swipe strip right of them scrolls the list with a finger
 for i in range(VROWS):
     cy = Y(RTOP + RH // 2 + i * (RH + RG))
-    add("meter cx=%d cy=%d w=%d h=%d key=rh%d strip=images/rowlit.png frames=2 when=%s" % (RCX, cy, RW, RH, i + 1, KBH))
-    ro_("r%d" % (i + 1), RCX + 6, cy, RW - 28, RH - 6, 24, "f4f1ea", "left", "semibold", KBH)
-LH_ = VROWS * RH + (VROWS - 1) * RG
-add("slider_v cx=%d cy=%d w=%d h=%d label=\"\" key=lsw img=images/clr_vthumb.png base=images/clr_vtrack.png ns=0 vs=0 bw=%d frames=16 overlay=0 when=%s" % (RCX, Y(RTOP + LH_ // 2), RW, LH_, RW, KBH))
-add("slider_v cx=1004 cy=%d w=48 h=220 label=\"\" key=scroll img=images/scr_thumb.png base=images/scr_track.png ns=0 vs=0 bw=48 when=%s" % (Y(RTOP + LH_ // 2 - 14), KBH))
+    gbtn("rt%d" % (i + 1), "r%d" % (i + 1), RCX, cy, RW, RH, "rowb", 24, "f4f1ea", "left", KBH)
+add("slider_v cx=%d cy=%d w=%d h=%d label=\"\" key=lsw img=images/clr_vthumb.png base=images/swipe_track.png ns=0 vs=0 bw=%d frames=16 overlay=0 when=%s" % (SWX, Y(RTOP + LISTH // 2), SWW, LISTH, SWW, KBH))
 # JJ VISION: the TV (its glass is drawn in the key colour in lbl_player), its state, ON/OFF, FULL SCREEN
 TVX = TVP[0] + 12 + TVP[2] // 2
 ro_("tv_txt", TVX, Y(TVP[1] + TVP[3] + 84), 236, 30, 22, "ffb52e", "center", "bold", KBH)
@@ -646,7 +654,7 @@ ro_("ytdlp_txt", 1080, Y(592), 340, 30, 22, "cfcbc0", "center")
 btn("ytdlp_update", 1130, Y(548), 240, 56, "ytdlp")
 open(OUT + "/layout.conf", "w").write("\n".join(Lc) + "\n")
 
-json.dump({"name": "Crate Rippa", "vendor": "JJ DA PLUG", "uid": "JJcR", "version": 1200, "so": "jj_craterippa.so", "params": "params.json",
+json.dump({"name": "Crate Rippa", "vendor": "JJ DA PLUG", "uid": "JJcR", "version": 1201, "so": "jj_craterippa.so", "params": "params.json",
            "layout": "layout.conf", "art": "html", "targets": ["armv7", "aarch64"],
            "defines": {"PARAM_TEXT_MAX": 128, "HAS_DISPLAY_REV": 1, "HAS_SONG_POS": 1, "HAS_LFO_BPM": 1, "MODULE_SUBDIR": "\"craterippa\""},
            "build": {"root": ".", "sources": ["engine.c", "src/tv.c", "src/screen.c", "src/hook.c"], "cflags": ["-O2", "-Wno-format-truncation"],
